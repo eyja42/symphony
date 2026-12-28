@@ -2,7 +2,7 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
   @moduledoc "按工单派遣单一角色。完成一个正式 Codex 回合即归还原版调度器。"
   alias SymphonyElixir.Codex.AppServer
   alias SymphonyElixir.{Config, PromptBuilder}
-  alias SymphonyElixir.GitHubIssueFields.{Checkout, Lifecycle, Policy, Runtime}
+  alias SymphonyElixir.GitHubIssueFields.{Checkout, CodexRunner, Lifecycle, Policy, Runtime}
 
   @doc "重读当前工单以恢复角色。没有新的开发任务时仅执行交接，不启动 Codex。"
   @spec run(map(), keyword()) :: :ok | {:error, term()}
@@ -23,12 +23,26 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
 
   defp run_session(job, opts) do
     if opts[:on_workspace], do: opts[:on_workspace].(job.path)
-    settings = Config.settings!()
-    binding = %{tracker_settings: Map.put(settings.tracker, :assignment, job), tool_specs: Policy.tools(job.role, settings.permissions)}
 
-    case AppServer.run_project(job.issue, &prompt(job, opts, &1), binding, opts) do
-      {:ok, _} -> :ok
-      {:error, _} = error -> error
+    # 配置重载失败时，不能用缓存的旧目录权限启动新回合。
+    with :ok <- Config.validate!(),
+         {:ok, settings} <- Config.settings(),
+         {:ok, roots} <- Policy.writable_roots(settings.permissions, job.role, job.path) do
+      {isolated, direct} = CodexRunner.split_roots(job.role, job.path, roots)
+
+      binding = %{
+        tracker_settings: Map.put(settings.tracker, :assignment, job),
+        tool_specs: Policy.tools(job.role, settings.permissions),
+        turn_sandbox_policy: CodexRunner.turn_policy(job.role, job.path, direct),
+        isolated_roots: isolated
+      }
+
+      prompt_opts = Keyword.merge(opts, writable_roots: roots, isolated_roots: isolated)
+
+      case AppServer.run_project(job.issue, &prompt(job, prompt_opts, &1), binding, opts) do
+        {:ok, _} -> :ok
+        {:error, _} = error -> error
+      end
     end
   end
 
@@ -41,7 +55,10 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
     revision = if job.mode == :revise, do: "本次决定为 Revise，请继续修订原 PR。"
     role = if session == :fresh, do: String.trim(instructions(job.role))
 
-    [intro, String.trim(task), discussion(job.history.comments), pr, revision, role]
+    isolated = Keyword.get(opts, :isolated_roots, %{})
+    directories = if map_size(isolated) > 0, do: "以下目录请用 symphony_exec_in_root 按名称在独立的 Windows 沙箱中修改，Git 提交仍在原工作区完成。\n#{Jason.encode!(isolated)}"
+
+    [intro, String.trim(task), discussion(job.history.comments), pr, revision, directories, role]
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
   end

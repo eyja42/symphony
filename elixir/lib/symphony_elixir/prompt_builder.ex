@@ -18,6 +18,7 @@ defmodule SymphonyElixir.PromptBuilder do
     |> Solid.render!(
       %{
         "attempt" => Keyword.get(opts, :attempt),
+        "permissions" => %{"working" => %{"writable_roots" => Keyword.get(opts, :writable_roots, %{})}},
         "issue" => issue |> Map.from_struct() |> to_solid_map()
       },
       @render_opts

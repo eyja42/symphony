@@ -97,13 +97,15 @@ defmodule SymphonyElixir.GitHubIssueFields.Init do
       provider:
         repository: #{Jason.encode!(provider["repository"])}
         app_credentials: #{Jason.encode!(provider["app_credentials"])}
-    workspace:
-      root: #{Jason.encode!(Path.join(root, "workspaces/symphony"))}
+    workspace: #{Jason.encode!(Path.join(root, "workspaces/symphony"))}
     human_review:
       on_pass: true
       on_fail: true
     permissions:
-      working: {create_issue: false, edit_requirements: false}
+      working:
+        create_issue: false
+        edit_requirements: false
+        writable_roots: {}
       review: {create_issue: false, edit_requirements: false}
     observability:
       dashboard_enabled: false

@@ -5,13 +5,81 @@ defmodule SymphonyElixir.GitHubIssueFields.Policy do
   alias SymphonyElixir.GitHubIssueFields.{API, History, Issues, Lifecycle, Runtime}
 
   @optional ~w(create_issue edit_requirements)
-  @doc "额外权限按角色分别开启，两个审批闸门独立于这些开关。"
+  @doc "按角色校验工作流权限，只有 Worker 可以声明具名目录。"
   @spec valid?(map()) :: boolean()
   def valid?(permissions) do
     Enum.all?(permissions, fn {role, actions} ->
       role in ~w(working review) and is_map(actions) and
-        Enum.all?(actions, fn {action, value} -> action in @optional and is_boolean(value) end)
+        Enum.all?(actions, fn
+          {"writable_roots", roots} when role == "working" and is_map(roots) -> Enum.all?(roots, &valid_root?/1)
+          {action, value} -> action in @optional and is_boolean(value)
+        end)
     end)
+  end
+
+  defp valid_root?({name, path}) when is_binary(name) and is_binary(path) do
+    String.trim(name) != "" and String.trim(path) != "" and not String.contains?(path, [<<0>>, "\n", "\r"]) and
+      Path.type(path) != :volumerelative and ".." not in Path.split(path) and not String.starts_with?(path, "~")
+  end
+
+  defp valid_root?(_), do: false
+
+  @doc "按本次检出目录展开宿主授权。只为 Worker 准备目录，拒绝工作树中的链接重定向。"
+  @spec writable_roots(map(), :working | :review, Path.t()) :: {:ok, map()} | {:error, term()}
+  def writable_roots(permissions, role, dir) do
+    roots = get_in(permissions, ["working", "writable_roots"]) || %{}
+
+    Enum.reduce_while(roots, {:ok, %{}}, fn {name, path}, {:ok, paths} ->
+      expanded = Path.expand(path, dir)
+
+      if role == :review or prepare_directory(expanded) == :ok do
+        {:cont, {:ok, Map.put(paths, name, expanded)}}
+      else
+        {:halt, {:error, {:unsafe_writable_root, name, expanded}}}
+      end
+    end)
+  end
+
+  # 逐层检查，既不跟随 Windows 目录联接，也不解析可能成环的符号链接。
+  defp prepare_directory(path) do
+    path
+    |> Path.split()
+    |> Enum.scan(&Path.join(&2, &1))
+    |> Enum.reduce_while(:ok, fn part, :ok ->
+      stat =
+        case File.lstat(part) do
+          {:error, :enoent} ->
+            # 多个 Worker 可能同时创建同一缓存，以创建后复查的目录类型为准。
+            File.mkdir(part)
+            File.lstat(part)
+
+          result ->
+            result
+        end
+
+      case stat do
+        {:ok, %File.Stat{type: :directory}} -> {:cont, :ok}
+        _ -> {:halt, :error}
+      end
+    end)
+  end
+
+  @doc "复核当前 Worker、工作流授权和目录本身。命令参数不能选择宿主路径或沙箱策略。"
+  @spec root_command(map(), String.t(), term()) :: {:ok, Path.t(), [String.t()]} | {:error, :permission_revoked}
+  def root_command(binding, thread, args) do
+    with nil <- Process.get({__MODULE__, thread}),
+         %{role: :working, path: dir} = job <- binding.tracker_settings.assignment,
+         %{"root" => name, "command" => [_ | _] = command} when map_size(args) == 2 <- args,
+         true <- Enum.all?(command, &is_binary/1),
+         path when is_binary(path) <- binding.isolated_roots[name],
+         {:ok, permissions} <- current_permissions(job),
+         configured when is_binary(configured) <- get_in(permissions, ["working", "writable_roots", name]),
+         ^path <- Path.expand(configured, dir),
+         :ok <- prepare_directory(path) do
+      {:ok, path, command}
+    else
+      _ -> {:error, :permission_revoked}
+    end
   end
 
   @doc "每个角色只发布自己的成果。可选工具默认不提供。"
@@ -63,12 +131,20 @@ defmodule SymphonyElixir.GitHubIssueFields.Policy do
   end
 
   defp allowed(job, name) do
+    with {:ok, permissions} <- current_permissions(job),
+         true <- Enum.any?(tools(job.role, permissions), &(&1.name == name)) do
+      :ok
+    else
+      _ -> {:error, :permission_revoked}
+    end
+  end
+
+  defp current_permissions(job) do
     with {:ok, %{app: app}} when app == job.app <- Runtime.context(),
          {:ok, wf} <- Workflow.load(),
          {:ok, %{tracker: %{kind: "github_issue_fields", provider: p}} = settings} <- Schema.parse(wf.config),
-         true <- p == Config.settings!().tracker.provider,
-         true <- Enum.any?(tools(job.role, settings.permissions), &(&1.name == name)) do
-      :ok
+         true <- p == Config.settings!().tracker.provider do
+      {:ok, settings.permissions}
     else
       _ -> {:error, :permission_revoked}
     end

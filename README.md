@@ -19,6 +19,8 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 将 `Symphony Status` 从 `Todo` 改为 `Queued` 才会开工。
 每次派发时，Worker 和 Reviewer 都会收到最新工单正文及按时间排列的全部 Issue 评论。
 修订优先恢复原 Worker。若桌面端占用已完成的会话，Symphony 可从其历史分叉并继续使用原 PR。
+在宿主的工作流中，`workspace` 指定工单工作区的父目录。
+需要编辑项目技能或共享缓存时，可按名称[为 Worker 开放额外目录](elixir/README.md#worker-可写目录)。Reviewer 仍为只读。
 接入、授权和审查流程见 [Elixir 使用说明](elixir/README.md#个人仓库接入)。
 
 ### Requirements

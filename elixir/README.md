@@ -31,6 +31,51 @@ GitHub 仓库。Issue、分支、PR 和 CI 都在该仓库中，个人 Project �
 关掉启动终端后服务继续运行。重启电脑后再次运行 `symphony init`。
 工作流旁的 `logs` 保存运行日志。每个仓库沿用自己的并发配置，无跨仓库总上限。
 
+### Worker 可写目录
+
+编辑部署目录的 `workflows/<owner>/<repo>/WORKFLOW.md`。将旧的 `workspace.root`
+改成下例中的路径字符串，保留原路径。已有工作流不会被 `symphony init` 改写。
+
+```yaml
+workspace: D:/projects/example/workspaces/symphony
+permissions:
+  working:
+    create_issue: false
+    edit_requirements: false
+    writable_roots:
+      skills: .agents/skills
+      cache: D:/scratch/example-cache
+  review:
+    create_issue: false
+    edit_requirements: false
+```
+
+`workspace` 是所有工单工作区的父目录。它的相对路径以宿主工作流所在目录为基准。
+上例中，`skills` 指向各自的 `<workspace>/<工单>/work-<编号>/.agents/skills`，
+`cache` 指向所有 Worker 共用的宿主目录。可在工作流正文中写
+`技能目录为 {{ permissions.working.writable_roots.skills }}`，模板会得到本次检出下的绝对路径。
+Reviewer 可以渲染同一模板，路径按审查工作树展开，文件系统仍为只读。
+
+- `writable_roots` 默认为 `{}`，Worker 保留工作树和 `.git` 写权限。
+  只有宿主工作流的 `permissions.working` 可以增加目录。新建、恢复和分叉都重新读取配置。
+  Issue、评论和检出文件不能声明授权。请将工作流和凭据存放在授权范围之外。
+- 使用非空名称和明确的目录路径。需要访问检出目录外的位置时写绝对路径。
+  不使用 `..`、`~`、符号链接或 Windows 目录联接。Worker 启动前会创建缺失目录。
+- Windows 令牌沙箱无法在只读父目录内直接开放子目录。对于 `.agents/skills`，
+  Worker 通过 `symphony_exec_in_root` 选择 `skills`，在该目录的独立 Codex 沙箱中运行命令。
+  其他 `.agents` 内容仍受保护。普通文件、共享缓存及 Git 提交使用主回合。
+  独立沙箱启动失败时不会在宿主直接执行命令。
+  Codex 只在创建线程时注册工具。升级前创建的线程在恢复或分叉时无法补注册，
+  需要新建 Worker 线程才能使用这类受保护的子目录。
+
+在已配置 Codex 沙箱的 Windows 宿主上，从 `elixir/` 运行下列测试。测试使用临时 Git 仓库和
+真实的 Codex `command/exec`，核对写入结果、越界拒绝、提交内容和 Reviewer 只读，不调用模型或 GitHub。
+
+```powershell
+$env:SYMPHONY_RUN_WINDOWS_SANDBOX = '1'
+mix test test/symphony_elixir/windows_sandbox_test.exs
+```
+
 ### 交接与恢复
 
 - 每次派发都以无人值守说明开头，随后是工作流渲染的最新工单内容、从早到晚的全部 Issue 评论、
@@ -220,8 +265,7 @@ tracker:
   kind: linear
   provider:
     project_slug: "..."
-workspace:
-  root: ~/code/workspaces
+workspace: ~/code/workspaces
 hooks:
   after_create: |
     git clone git@github.com:your-org/your-repo.git .
@@ -274,7 +318,7 @@ Notes:
   workspace. Use `$VAR`/host-side secret references so Symphony can keep the token out of the
   child environment.
 - For path values, `~` is expanded to the home directory.
-- For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
+- For env-backed path values, use `$VAR`. `workspace` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the
   launched shell.
 
@@ -282,8 +326,7 @@ Notes:
 tracker:
   provider:
     api_key: $LINEAR_API_KEY
-workspace:
-  root: $SYMPHONY_WORKSPACE_ROOT
+workspace: $SYMPHONY_WORKSPACE_ROOT
 hooks:
   after_create: |
     git clone --depth 1 "$SOURCE_REPO_URL" .

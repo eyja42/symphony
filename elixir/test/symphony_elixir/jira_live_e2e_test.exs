@@ -154,8 +154,7 @@ defmodule SymphonyElixir.Jira.LiveE2ETest do
           project_key: #{Jason.encode!(project_key)}
         active_states: [#{Jason.encode!(active_state)}]
         terminal_states: [#{Jason.encode!(terminal_state)}]
-      workspace:
-        root: #{Jason.encode!(workspace_root)}
+      workspace: #{Jason.encode!(workspace_root)}
       agent:
         max_turns: 3
       codex:

@@ -138,8 +138,7 @@ defmodule SymphonyElixir.Asana.LiveE2ETest do
           api_key: "$ASANA_PAT"
         active_states: [#{Jason.encode!(active_name)}]
         terminal_states: [#{Jason.encode!(done_name)}]
-      workspace:
-        root: #{Jason.encode!(workspace_root)}
+      workspace: #{Jason.encode!(workspace_root)}
       agent:
         max_turns: 3
       codex:

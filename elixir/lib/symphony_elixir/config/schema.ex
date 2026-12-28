@@ -108,23 +108,6 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
-  defmodule Workspace do
-    @moduledoc false
-    use Ecto.Schema
-    import Ecto.Changeset
-
-    @primary_key false
-    embedded_schema do
-      field(:root, :string, default: Path.join(System.tmp_dir!(), "symphony_workspaces"))
-    end
-
-    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
-    def changeset(schema, attrs) do
-      schema
-      |> cast(attrs, [:root], empty_values: [])
-    end
-  end
-
   defmodule Worker do
     @moduledoc false
     use Ecto.Schema
@@ -294,11 +277,11 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   embedded_schema do
+    field(:workspace, :string, default: "")
     field(:permissions, :map, default: %{})
     field(:human_review, :map, default: %{"on_pass" => true, "on_fail" => true})
     embeds_one(:tracker, Tracker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:polling, Polling, on_replace: :update, defaults_to_struct: true)
-    embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
     embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
@@ -309,9 +292,12 @@ defmodule SymphonyElixir.Config.Schema do
 
   @spec parse(map()) :: {:ok, %__MODULE__{}} | {:error, {:invalid_workflow_config, String.t()}}
   def parse(config) when is_map(config) do
-    config
-    |> normalize_keys()
+    # 保留授权项中的空值，让权限校验明确拒绝不完整的目录声明。
+    {permissions, settings} = Map.split(normalize_keys(config), ["permissions"])
+
+    settings
     |> drop_nil_values()
+    |> Map.merge(permissions)
     |> changeset()
     |> apply_action(:validate)
     |> case do
@@ -331,7 +317,7 @@ defmodule SymphonyElixir.Config.Schema do
 
       _ ->
         workspace
-        |> default_workspace_root(settings.workspace.root)
+        |> default_workspace_root(settings.workspace)
         |> expand_local_workspace_root()
         |> default_turn_sandbox_policy()
     end
@@ -346,7 +332,7 @@ defmodule SymphonyElixir.Config.Schema do
 
       _ ->
         workspace
-        |> default_workspace_root(settings.workspace.root)
+        |> default_workspace_root(settings.workspace)
         |> default_runtime_turn_sandbox_policy(opts)
     end
   end
@@ -389,7 +375,7 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp changeset(attrs) do
     %__MODULE__{}
-    |> cast(attrs, [:permissions, :human_review])
+    |> cast(attrs, [:workspace, :permissions, :human_review])
     |> validate_required([:permissions, :human_review])
     |> validate_change(:human_review, fn :human_review, gates ->
       if Map.drop(gates, ~w(on_pass on_fail)) == %{} and Enum.all?(Map.values(gates), &is_boolean/1),
@@ -397,11 +383,10 @@ defmodule SymphonyElixir.Config.Schema do
         else: [human_review: "expected boolean on_pass or on_fail"]
     end)
     |> validate_change(:permissions, fn :permissions, permissions ->
-      if Policy.valid?(permissions), do: [], else: [permissions: "invalid role, action or transition"]
+      if Policy.valid?(permissions), do: [], else: [permissions: "invalid role, action or working.writable_roots directory map"]
     end)
     |> cast_embed(:tracker, with: &Tracker.changeset/2)
     |> cast_embed(:polling, with: &Polling.changeset/2)
-    |> cast_embed(:workspace, with: &Workspace.changeset/2)
     |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:agent, with: &Agent.changeset/2)
     |> cast_embed(:codex, with: &Codex.changeset/2)
@@ -454,10 +439,7 @@ defmodule SymphonyElixir.Config.Schema do
         terminal_states: terminal_states
     }
 
-    workspace = %{
-      settings.workspace
-      | root: resolve_path_value(settings.workspace.root, Path.join(System.tmp_dir!(), "symphony_workspaces"))
-    }
+    workspace = resolve_path_value(settings.workspace, Path.join(System.tmp_dir!(), "symphony_workspaces"))
 
     codex = %{
       settings.codex
