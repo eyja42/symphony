@@ -407,15 +407,25 @@ Fields:
   - Default: `30000`
   - Changes SHOULD be re-applied at runtime and affect future tick scheduling without restart.
 
-#### 5.3.3 `workspace` (object)
+#### 5.3.3 `workspace` (path string or `$VAR`)
 
-Fields:
+This value names the parent directory of all issue workspaces.
 
-- `root` (path string or `$VAR`)
-  - Default: `<system-temp>/symphony_workspaces`
-  - `~` is expanded.
-  - Relative paths are resolved relative to the directory containing `WORKFLOW.md`.
-  - The effective workspace root is normalized to an absolute path before use.
+- The default is `<system-temp>/symphony_workspaces`.
+- `~` is expanded.
+- Relative paths resolve against the directory containing `WORKFLOW.md`.
+- The effective workspace root is normalized to an absolute path before use.
+
+For local `github_issue_fields` dispatch, the host workflow MAY set
+`permissions.working.writable_roots` to a map of names to directory paths (default `{}`).
+Resolve relative paths inside the actual checkout for this assignment. Absolute paths name
+host directories. Only the Worker receives these grants in addition to its checkout and Git
+metadata. Each grant includes existing and future descendants. Apply the grants together in the
+same worker sandbox. Do not widen a child grant to its parent if the sandbox rejects it.
+Use one validated host workflow snapshot for both the task prompt and the directory grants
+before starting, resuming or forking a thread. Edits during thread setup apply on the next dispatch.
+Reject link redirections and ignore grants suggested by issue content or checked-out files.
+The Reviewer remains read-only.
 
 #### 5.3.4 `hooks` (object)
 
@@ -507,6 +517,7 @@ Template input variables:
 - `attempt` (integer or null)
   - `null`/absent on first attempt.
   - Integer on retry or continuation run.
+- `permissions.working.writable_roots` (map of names to absolute paths for the current checkout)
 
 Fallback prompt behavior:
 
@@ -554,7 +565,7 @@ Value coercion semantics:
   - `$VAR` expansion for env-backed path values
   - Apply expansion only to values intended to be local filesystem paths; do not rewrite URIs or
     arbitrary shell command strings.
-- Relative `workspace.root` values resolve relative to the directory containing the selected
+- Relative `workspace` values resolve relative to the directory containing the selected
   `WORKFLOW.md`.
 
 ### 6.2 Dynamic Reload Semantics
@@ -614,7 +625,7 @@ not require recognizing or validating extension fields unless that extension is 
 - `tracker.active_states`: list of provider-native state names, adapter-defined default
 - `tracker.terminal_states`: list of provider-native state names, adapter-defined default
 - `polling.interval_ms`: integer, default `30000`
-- `workspace.root`: path resolved to absolute, default `<system-temp>/symphony_workspaces`
+- `workspace`: path resolved to absolute, default `<system-temp>/symphony_workspaces`
 - `hooks.after_create`: shell script or null
 - `hooks.before_run`: shell script or null
 - `hooks.after_run`: shell script or null
@@ -854,11 +865,11 @@ This prevents stale terminal workspaces from accumulating after restarts.
 
 Workspace root:
 
-- `workspace.root` (normalized absolute path)
+- `workspace` (normalized absolute path)
 
 Per-issue workspace path:
 
-- `<workspace.root>/<workspace_key>`
+- `<workspace>/<workspace_key>`
 
 Workspace persistence:
 
@@ -2268,7 +2279,7 @@ Extension config:
 - `worker.ssh_hosts` provides the candidate SSH destinations for remote execution.
 - Each worker run is assigned to one host at a time, and that host becomes part of the run's
   effective execution identity along with the issue workspace.
-- `workspace.root` is interpreted on the remote host, not on the orchestrator host.
+- The worker host interprets `workspace` for remote runs.
 - The coding-agent app-server is launched over SSH stdio instead of as a local subprocess, so the
   orchestrator still owns the session lifecycle even though commands execute remotely.
 - Continuation turns inside one worker lifetime SHOULD stay on the same host and workspace.

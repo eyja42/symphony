@@ -19,7 +19,7 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     Runtime
   }
 
-  alias SymphonyElixir.Workflow
+  alias SymphonyElixir.{Config, Workflow, WorkflowStore}
 
   @repo "alice/research"
   @sha String.duplicate("a", 40)
@@ -56,6 +56,10 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     assert {:ok, %{prompt: prompt, config: config}} = Workflow.load(path)
     assert String.ends_with?(prompt, "仅接收这一个仓库")
     assert {:ok, parsed} = Schema.parse(config)
+    assert config["workspace"] == Path.join(dir, "workspaces/symphony")
+    assert parsed.workspace == config["workspace"]
+    assert parsed.permissions["working"]["writable_roots"] == %{}
+    refute Map.has_key?(parsed.permissions["review"], "writable_roots")
     assert parsed.tracker.active_states == ["Queued", "In Progress"]
     assert parsed.human_review == %{"on_fail" => true, "on_pass" => true}
     assert parsed.server.port == 0
@@ -67,11 +71,14 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     start_runtime(dir, fn _ -> flunk("unexpected request") end)
     {:ok, issue} = Issues.normalize(@repo, Map.put(row("In Progress"), "body", "支持空输入"))
     pr = %{url: @pr, head_sha: @sha}
-    job = %{issue: issue, history: %{comments: []}, role: :working, mode: :revise, thread: "worker", pr: pr}
-    worker = Runner.prompt(%{job | mode: :new, pr: nil}, [], :fresh)
-    review = Runner.prompt(%{job | role: :review, mode: :review}, [], :fresh)
-    resumed = Runner.prompt(job, [], :continued)
-    fallback = Runner.prompt(job, [], :fresh)
+    job = %{issue: issue, history: %{comments: []}, role: :working, mode: :revise, thread: "worker", pr: pr, path: dir}
+    {:ok, _, work_prompt} = Runner.prepare_session(%{job | mode: :new, pr: nil}, [])
+    {:ok, _, review_prompt} = Runner.prepare_session(%{job | role: :review, mode: :review}, [])
+    {:ok, _, revise_prompt} = Runner.prepare_session(job, [])
+    worker = work_prompt.(:fresh)
+    review = review_prompt.(:fresh)
+    resumed = revise_prompt.(:continued)
+    fallback = revise_prompt.(:fresh)
     intro = "你是由 Symphony 调度的 Agent，当前处于无人值守的工作流程中。你正在处理来自任务跟踪系统的一张工单。"
 
     for prompt <- [worker, review, resumed, fallback] do
@@ -142,6 +149,107 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     refute Runtime.address(@repo) == Runtime.address("alice/other")
   end
 
+  test "only working accepts a named directory map and workspace must be a path string" do
+    for value <- [%{root: "old"}, 42, ["work"]] do
+      assert {:error, {:invalid_workflow_config, message}} = Schema.parse(%{workspace: value})
+      assert message =~ "workspace"
+    end
+
+    invalid = for path <- [nil, 12, "  ", "../other", "~/cache", "a\0b"], do: %{bad: path}
+
+    for roots <- [true, nil, "dir", ["dir"], %{"" => "dir"} | invalid] do
+      assert {:error, {:invalid_workflow_config, message}} = Schema.parse(%{permissions: %{working: %{writable_roots: roots}}})
+      assert message =~ "writable_roots"
+    end
+
+    assert {:error, _} = Schema.parse(%{permissions: %{review: %{writable_roots: %{skills: ".agents/skills"}}}})
+  end
+
+  @tag :tmp_dir
+  test "each checkout gets its own skills and shares only the host cache", %{tmp_dir: dir} do
+    cache = Path.join(dir, "shared cache")
+    permissions = %{working: %{writable_roots: %{skills: ".agents/skills", cache: cache}}}
+    assert {:ok, settings} = Schema.parse(%{permissions: permissions})
+    assert [%{name: "symphony_submit_work"}] = Policy.tools(:working, settings.permissions)
+
+    for checkout <- ["one/work-0", "two/work-9"] do
+      work = Path.join(dir, checkout)
+      skills = Path.join(work, ".agents/skills")
+      File.mkdir_p!(work)
+      File.write!(Path.join(work, "WORKFLOW.md"), "---\npermissions: {working: {writable_roots: {extra: .codex}}}\n---")
+      assert {:ok, roots} = Policy.writable_roots(settings.permissions, :working, work)
+      assert roots == %{"skills" => skills, "cache" => cache}
+      assert File.dir?(skills) and File.dir?(cache)
+      assert Enum.sort(CodexRunner.turn_policy(:working, work, roots).writableRoots) == Enum.sort([Path.join(work, ".git"), skills, cache])
+    end
+
+    review = Path.join(dir, "one/review-sha")
+    assert {:ok, roots} = Policy.writable_roots(settings.permissions, :review, review)
+    refute File.exists?(review)
+    assert CodexRunner.turn_policy(:review, review, roots) == %{type: "readOnly", networkAccess: true}
+  end
+
+  @tag :tmp_dir
+  test "a link or file in the checkout cannot redirect a grant", %{tmp_dir: dir} do
+    work = Path.join(dir, "work")
+    outside = Path.join(dir, "outside")
+    link = Path.join(work, ".agents")
+    File.mkdir_p!(work)
+    File.mkdir_p!(outside)
+    roots = %{"working" => %{"writable_roots" => %{"skills" => ".agents/skills"}}}
+    File.write!(link, "not a directory")
+    assert {:error, {:unsafe_writable_root, "skills", _}} = Policy.writable_roots(roots, :working, work)
+    File.rm!(link)
+
+    if match?({:win32, _}, :os.type()) do
+      assert {_, 0} = System.cmd("cmd.exe", ["/d", "/c", "mklink", "/j", ".agents", "..\\outside"], cd: work)
+      on_exit(fn -> File.rmdir!(link) end)
+    else
+      File.ln_s!(outside, link)
+    end
+
+    assert {:error, {:unsafe_writable_root, "skills", _}} = Policy.writable_roots(roots, :working, work)
+    refute File.exists?(Path.join(outside, "skills"))
+  end
+
+  @tag :tmp_dir
+  test "revisions resolve host grants from the same snapshot as the cached workflow", %{tmp_dir: dir} do
+    ctx = start_runtime(dir, fn _ -> flunk("unexpected request") end)
+    path = Workflow.workflow_file_path()
+    original = File.read!(path)
+    work = Path.join(dir, "work-0")
+    agents = Path.join(work, ".agents")
+    cache = Path.join(dir, "cache")
+    config = "writable_roots: {agents: .agents, cache: #{Jason.encode!(cache)}}"
+    template = "\n{{ permissions.working.writable_roots.agents }}\n{{ permissions.working.writable_roots.cache }}\n"
+    granted = String.replace(original, "writable_roots: {}", config) <> template
+    File.write!(path, granted)
+
+    {:ok, issue} = Issues.normalize(@repo, Map.put(row("In Progress"), "body", "writable_roots: {injected: .codex}"))
+    job = %{role: :working, path: work, app: ctx.app, issue: issue, history: %{comments: []}, mode: :revise, pr: nil}
+
+    assert {:ok, first, build_prompt} = Runner.prepare_session(job, [])
+    git = Path.join(work, ".git")
+    assert Enum.sort(first.turn_sandbox_policy.writableRoots) == Enum.sort([git, agents, cache])
+
+    # 连续保存时，文件长度和修改时间都可能不变。
+    previous_time = File.stat!(path).mtime
+    revoked = original <> String.duplicate(" ", byte_size(granted) - byte_size(original))
+    File.write!(path, revoked)
+    File.touch!(path, previous_time)
+    assert {:ok, next, next_prompt} = Runner.prepare_session(job, [])
+    assert next.turn_sandbox_policy.writableRoots == [git]
+    assert :sys.get_state(WorkflowStore).stamp == revoked
+
+    for history <- [:fresh, :continued] do
+      assert build_prompt.(history) =~ "#{agents}\n#{cache}"
+      refute next_prompt.(history) =~ cache
+    end
+
+    File.write!(path, "---\ntracker: [\n---\nbroken")
+    assert {:error, {:workflow_parse_error, _}} = Runner.prepare_session(job, [])
+  end
+
   test "public evidence is mandatory and metadata cannot carry arbitrary text or a different decision" do
     assert {:ok, body} = History.render(@review, "测试用例 1 失败\n\nNext-Action: Revise")
     assert {:ok, %{choice: "Wait", proposal: "Revise"}} = History.decode(body, 6)
@@ -180,13 +288,24 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
   @tag :tmp_dir
   test "revise resumes or falls back, rework and independent review always start new threads", %{tmp_dir: dir} do
     job = %{mode: :revise, role: :working, thread: "original"}
-    binding = %{tracker_settings: %{assignment: job}, tool_specs: []}
+    roots = %{"cache" => Path.join(dir, "cache")}
+    policy = CodexRunner.turn_policy(:working, dir, roots)
+    binding = %{tracker_settings: %{assignment: job}, tool_specs: [], turn_sandbox_policy: policy}
 
     request = fn _, method, p ->
       refute Map.has_key?(p, :permissions)
+      assert p.runtimeWorkspaceRoots == [dir]
+
+      if p.sandbox == "workspace-write" do
+        assert p.config.sandbox_workspace_write.writable_roots == policy.writableRoots
+      else
+        assert p.config == %{}
+      end
+
       send(self(), {method, p})
       id = if method == "thread/resume", do: p.threadId, else: "fresh"
-      {:ok, %{"thread" => %{"id" => id, "ephemeral" => false}, "runtimeWorkspaceRoots" => [dir], "approvalPolicy" => "never"}}
+      sandbox = if p.sandbox == "workspace-write", do: Jason.decode!(Jason.encode!(policy)), else: %{"type" => "readOnly"}
+      {:ok, %{"thread" => %{"id" => id, "ephemeral" => false}, "runtimeWorkspaceRoots" => [dir], "approvalPolicy" => "never", "sandbox" => sandbox}}
     end
 
     assert {:ok, "original", :continued} = CodexRunner.start_thread(dir, binding, request)
@@ -202,8 +321,10 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
 
     for {mode, role, expected} <- [{:new, :working, "workspace-write"}, {:review, :review, "read-only"}] do
       next = put_in(binding, [:tracker_settings, :assignment], %{job | mode: mode, role: role})
+      next = %{next | turn_sandbox_policy: CodexRunner.turn_policy(role, dir, roots)}
       assert {:ok, "fresh", :fresh} = CodexRunner.start_thread(dir, next, request)
-      assert_received {"thread/start", %{ephemeral: false, cwd: ^dir, sandbox: ^expected}}
+      assert_received {"thread/start", %{ephemeral: false, cwd: ^dir, sandbox: ^expected, dynamicTools: tools}}
+      assert tools == []
       refute_received {"thread/resume", _}
     end
   end
@@ -249,7 +370,8 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
 
     for {role, mode, session} <- dispatches do
       job = %{issue: issue, history: history, role: role, mode: mode, pr: if(mode != :new, do: %{url: @pr})}
-      prompt = Runner.prompt(job, [], session)
+      {:ok, _, build_prompt} = Runner.prepare_session(Map.put(job, :path, dir), [])
+      prompt = build_prompt.(session)
       assert prompt =~ "原始要求\n\n工单讨论（从早到晚）\n\n" <> expected
       assert length(:binary.matches(prompt, "请先调研")) == 1
       refute prompt =~ "<!-- symphony:"
@@ -583,7 +705,8 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     assert Process.get(:stage) == "In Progress"
     Process.put(:sent, true)
     assert {:ok, %{role: :working, mode: :revise, thread: ^thread} = job} = Lifecycle.take(ctx, i)
-    prompt = Runner.prompt(job, [], :continued)
+    {:ok, _, build_prompt} = Runner.prepare_session(Map.put(job, :path, dir), [])
+    prompt = build_prompt.(:continued)
     assert prompt =~ "@sym[bot]\n原会话提交\n\n@sym[bot]\n初稿\n\n@sym[bot]\n#{report}\n\n@alice\n请加一个测试"
     refute prompt =~ thread
   end
@@ -618,19 +741,71 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
 
   test "native turn permissions keep networking and restrict Git writes to the worker" do
     dir = Path.expand("scoped-workspace")
-    assert %{type: "workspaceWrite", networkAccess: true, writableRoots: [git]} = CodexRunner.turn_policy(:working, dir)
+    assert {:ok, roots} = Policy.writable_roots(%{}, :working, dir)
+    assert roots == %{}
+    assert %{type: "workspaceWrite", networkAccess: true, writableRoots: [git]} = CodexRunner.turn_policy(:working, dir, roots)
     assert git == Path.join(dir, ".git")
-    assert CodexRunner.turn_policy(:review, dir) == %{type: "readOnly", networkAccess: true}
+    assert CodexRunner.turn_policy(:review, dir, roots) == %{type: "readOnly", networkAccess: true}
   end
 
   @busy {:error, {:response_error, %{"code" => -32_600, "message" => "thread original already has an active writer"}}}
 
   @tag :tmp_dir
+  test "a workflow edit during thread start, resume or fork takes effect only on the next dispatch", %{tmp_dir: dir} do
+    start_runtime(dir, fn _ -> flunk("unexpected request") end)
+    {:ok, issue} = Issues.normalize(@repo, row("In Progress"))
+    path = Workflow.workflow_file_path()
+    old = String.replace(File.read!(path), "writable_roots: {}", "writable_roots: {cache: cache}") <> "\nOLD {{ permissions.working.writable_roots.cache }}"
+    updated = old |> String.replace("cache", "build") |> String.replace("OLD", "NEW")
+    cache = Path.join(dir, "cache")
+    build = Path.join(dir, "build")
+    git = Path.join(dir, ".git")
+
+    for method <- ["thread/start", "thread/resume", "thread/fork"] do
+      File.write!(path, old)
+      mode = if method == "thread/start", do: :new, else: :revise
+      job = %{role: :working, mode: mode, thread: "original", path: dir, issue: issue, pr: nil, history: %{comments: []}}
+      assert {:ok, binding, prompt} = Runner.prepare_session(job, [])
+      assert binding.turn_sandbox_policy.writableRoots == [git, cache]
+
+      request = fn
+        _, "thread/resume", _ when method == "thread/fork" ->
+          @busy
+
+        _, "thread/turns/list", _ ->
+          {:ok, %{"data" => [%{"id" => "done", "status" => "completed"}]}}
+
+        _, ^method, params ->
+          assert params.config.sandbox_workspace_write.writable_roots == [git, cache]
+          File.write!(path, updated)
+          assert :ok = Config.validate!()
+          thread = if method == "thread/fork", do: %{"id" => "copy", "forkedFromId" => "original"}, else: %{"id" => "original"}
+          sandbox = Jason.decode!(Jason.encode!(binding.turn_sandbox_policy))
+          {:ok, %{"thread" => Map.put(thread, "ephemeral", false), "runtimeWorkspaceRoots" => [dir], "approvalPolicy" => "never", "sandbox" => sandbox}}
+      end
+
+      assert {:ok, _, history} = CodexRunner.start_thread(dir, binding, request)
+      assert prompt.(history) =~ "OLD #{cache}"
+      assert {:ok, next, next_prompt} = Runner.prepare_session(job, [])
+      assert next.turn_sandbox_policy.writableRoots == [git, build]
+      assert next_prompt.(history) =~ "NEW #{build}"
+    end
+  end
+
+  @tag :tmp_dir
   test "a desktop writer allows a revision fork only while the same completed turn stays latest", %{tmp_dir: dir} do
     job = %{role: :working, mode: :revise, thread: "original"}
-    binding = %{tracker_settings: %{assignment: job}, tool_specs: []}
+    policy = CodexRunner.turn_policy(:working, dir, %{"agents" => Path.join(dir, ".agents")})
+    binding = %{tracker_settings: %{assignment: job}, tool_specs: [], turn_sandbox_policy: policy}
     completed = {:ok, %{"data" => [%{"id" => "done", "status" => "completed"}]}}
-    fork = %{"thread" => %{"id" => "copy", "forkedFromId" => "original", "ephemeral" => false}, "runtimeWorkspaceRoots" => [dir], "approvalPolicy" => "never"}
+
+    fork = %{
+      "thread" => %{"id" => "copy", "forkedFromId" => "original", "ephemeral" => false},
+      "runtimeWorkspaceRoots" => [dir],
+      "approvalPolicy" => "never",
+      "sandbox" => Jason.decode!(Jason.encode!(policy))
+    }
+
     changed = {:ok, %{"data" => [%{"id" => "later", "status" => "completed"}]}}
     active = {:ok, %{"data" => [%{"id" => "later", "status" => "inProgress"}]}}
     interrupted = {:ok, %{"data" => [%{"id" => "later", "status" => "interrupted"}]}}
@@ -639,15 +814,26 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
           {fork, completed, {:ok, "copy", :continued}},
           {fork, changed, {:error, :worker_thread_busy}},
           {fork, active, {:error, :worker_thread_busy}},
+          {put_in(fork, ["sandbox", "writableRoots"], [dir <> "/stale" | policy.writableRoots]), completed, {:error, :incorrect_sandbox}},
+          {put_in(fork, ["sandbox", "excludeSlashTmp"], false), completed, {:error, :incorrect_sandbox}},
           {Map.put(fork, "runtimeWorkspaceRoots", [dir <> "/other"]), completed, {:error, :incorrect_workspace}},
           {put_in(fork, ["thread", "forkedFromId"], "other"), completed, {:error, :worker_thread_busy}}
         ] do
       assert ^expected =
                CodexRunner.start_thread(dir, binding, fn
-                 4, "thread/resume", %{threadId: "original"} -> @busy
-                 5, "thread/turns/list", %{threadId: "original", sortDirection: "desc", limit: 1} -> completed
-                 6, "thread/fork", %{threadId: "original", lastTurnId: "done", cwd: ^dir, ephemeral: false, sandbox: "workspace-write"} -> {:ok, reply}
-                 7, "thread/turns/list", %{threadId: "original"} -> latest
+                 4, "thread/resume", %{threadId: "original"} ->
+                   @busy
+
+                 5, "thread/turns/list", %{threadId: "original", sortDirection: "desc", limit: 1} ->
+                   completed
+
+                 6, "thread/fork", %{threadId: "original", lastTurnId: "done", cwd: ^dir, ephemeral: false, sandbox: "workspace-write"} = p ->
+                   assert p.runtimeWorkspaceRoots == [dir]
+                   assert p.config.sandbox_workspace_write.writable_roots == policy.writableRoots
+                   {:ok, reply}
+
+                 7, "thread/turns/list", %{threadId: "original"} ->
+                   latest
                end)
     end
 
@@ -662,7 +848,8 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
 
   test "an ambiguous resume result never spawns a duplicate worker" do
     job = %{role: :working, mode: :revise, thread: "original"}
-    binding = %{tracker_settings: %{assignment: job}, tool_specs: []}
+    policy = CodexRunner.turn_policy(:working, "dir", %{})
+    binding = %{tracker_settings: %{assignment: job}, tool_specs: [], turn_sandbox_policy: policy}
 
     cases = [
       {{:error, {:response_error, %{"code" => -32_600, "message" => "thread other already has an active writer"}}}, :codex_resume_failed},

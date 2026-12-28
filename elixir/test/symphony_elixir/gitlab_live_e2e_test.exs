@@ -119,8 +119,7 @@ defmodule SymphonyElixir.GitLab.LiveE2ETest do
           api_key: "$GITLAB_PAT"
         active_states: ["opened"]
         terminal_states: ["closed"]
-      workspace:
-        root: #{Jason.encode!(workspace_root)}
+      workspace: #{Jason.encode!(workspace_root)}
       agent:
         max_turns: 3
       codex:

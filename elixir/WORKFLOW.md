@@ -3,6 +3,12 @@
 # tracker.kind 为 github_issue_fields 时，provider 使用 repository 和 app_credentials。
 # human_review.on_pass 和 human_review.on_fail 默认均为 true。
 # permissions.working 和 permissions.review 下的 create_issue 与 edit_requirements 默认关闭。
+# 仅在宿主的个人仓库工作流中按需开放 Worker 目录，默认 writable_roots 为 {}。
+# permissions:
+#   working:
+#     writable_roots:
+#       agents: .agents
+#       cache: D:/scratch/example-cache
 tracker:
   kind: linear
   provider:
@@ -21,8 +27,7 @@ tracker:
     - Done
 polling:
   interval_ms: 5000
-workspace:
-  root: ~/code/symphony-workspaces
+workspace: ~/code/symphony-workspaces
 hooks:
   after_create: |
     git clone --depth 1 https://github.com/openai/symphony .

@@ -1429,6 +1429,10 @@ defmodule SymphonyElixir.CoreTest do
     assert Config.workflow_prompt() =~ "{{ issue.identifier }}"
     assert Config.workflow_prompt() =~ "{{ issue.title }}"
     assert Config.workflow_prompt() =~ "{{ issue.description }}"
+
+    write_workflow_file!(Workflow.workflow_file_path(), prompt: "New template")
+    assert PromptBuilder.build_prompt(issue, [], "") == prompt
+    assert PromptBuilder.build_prompt(issue) == "New template"
   end
 
   test "prompt builder default template handles missing issue body" do

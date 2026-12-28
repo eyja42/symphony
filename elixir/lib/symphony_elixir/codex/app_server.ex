@@ -42,8 +42,8 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
   @spec run_project(map(), (:continued | :fresh -> String.t()), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def run_project(issue, build_prompt, %{tracker_settings: %{kind: "github_issue_fields", assignment: %{path: path}}} = binding, opts) do
-    with {:ok, dir} <- validate_workspace_cwd(path, nil),
-         {:ok, port} <- CodexRunner.open_port(dir, @port_line_bytes) do
+    with {:ok, ^path} <- validate_workspace_cwd(path, nil),
+         {:ok, port} <- CodexRunner.open_port(path, @port_line_bytes) do
       try do
         request = fn id, method, params ->
           send_message(port, %{"id" => id, "method" => method, "params" => params})
@@ -51,17 +51,17 @@ defmodule SymphonyElixir.Codex.AppServer do
         end
 
         with :ok <- send_initialize(port),
-             {:ok, thread, history} <- CodexRunner.start_thread(dir, binding, request) do
+             {:ok, thread, history} <- CodexRunner.start_thread(path, binding, request) do
           session = %{
             port: port,
             metadata: port_metadata(port, nil),
             thread_id: thread,
-            workspace: dir,
+            workspace: path,
             worker_host: nil,
             approval_policy: "never",
             auto_approve_requests: false,
             thread_sandbox: CodexRunner.sandbox(binding.tracker_settings.assignment.role),
-            turn_sandbox_policy: CodexRunner.turn_policy(binding.tracker_settings.assignment.role, dir),
+            turn_sandbox_policy: binding.turn_sandbox_policy,
             dynamic_tool_binding: binding
           }
 
@@ -71,6 +71,9 @@ defmodule SymphonyElixir.Codex.AppServer do
       after
         stop_port(port)
       end
+    else
+      {:ok, _} -> {:error, :incorrect_workspace}
+      error -> error
     end
   end
 

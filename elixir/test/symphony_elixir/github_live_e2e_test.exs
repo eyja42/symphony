@@ -102,8 +102,7 @@ defmodule SymphonyElixir.GitHub.LiveE2ETest do
           token: "$GITHUB_TOKEN"
         active_states: ["open"]
         terminal_states: ["closed"]
-      workspace:
-        root: #{Jason.encode!(workspace_root)}
+      workspace: #{Jason.encode!(workspace_root)}
       agent:
         max_turns: 3
       codex:

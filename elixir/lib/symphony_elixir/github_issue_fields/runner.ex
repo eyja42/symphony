@@ -1,8 +1,8 @@
 defmodule SymphonyElixir.GitHubIssueFields.Runner do
   @moduledoc "按工单派遣单一角色。完成一个正式 Codex 回合即归还原版调度器。"
   alias SymphonyElixir.Codex.AppServer
-  alias SymphonyElixir.{Config, PromptBuilder}
-  alias SymphonyElixir.GitHubIssueFields.{Checkout, Lifecycle, Policy, Runtime}
+  alias SymphonyElixir.GitHubIssueFields.{Checkout, CodexRunner, Lifecycle, Policy, Runtime}
+  alias SymphonyElixir.{PromptBuilder, WorkflowStore}
 
   @doc "重读当前工单以恢复角色。没有新的开发任务时仅执行交接，不启动 Codex。"
   @spec run(map(), keyword()) :: :ok | {:error, term()}
@@ -23,20 +23,31 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
 
   defp run_session(job, opts) do
     if opts[:on_workspace], do: opts[:on_workspace].(job.path)
-    settings = Config.settings!()
-    binding = %{tracker_settings: Map.put(settings.tracker, :assignment, job), tool_specs: Policy.tools(job.role, settings.permissions)}
 
-    case AppServer.run_project(job.issue, &prompt(job, opts, &1), binding, opts) do
-      {:ok, _} -> :ok
-      {:error, _} = error -> error
+    with {:ok, binding, build_prompt} <- prepare_session(job, opts),
+         {:ok, _} <- AppServer.run_project(job.issue, build_prompt, binding, opts) do
+      :ok
     end
   end
 
-  @doc "每次派发都提供当前工单和完整讨论，只有新会话需要角色说明。"
-  @spec prompt(map(), keyword(), :continued | :fresh) :: String.t()
-  def prompt(job, opts, session) do
+  @doc "在连接 Codex 前用同一份工作流生成回合权限和任务正文。线程建立后只补充角色说明。"
+  @spec prepare_session(map(), keyword()) :: {:ok, map(), (:fresh | :continued -> String.t())} | {:error, term()}
+  def prepare_session(job, opts) do
+    with {:ok, settings, template} <- WorkflowStore.snapshot(),
+         {:ok, roots} <- Policy.writable_roots(settings.permissions, job.role, job.path) do
+      binding = %{
+        tracker_settings: Map.put(settings.tracker, :assignment, job),
+        tool_specs: Policy.tools(job.role, settings.permissions),
+        turn_sandbox_policy: CodexRunner.turn_policy(job.role, job.path, roots)
+      }
+
+      task = PromptBuilder.build_prompt(job.issue, Keyword.put(opts, :writable_roots, roots), template)
+      {:ok, binding, &prompt(job, task, &1)}
+    end
+  end
+
+  defp prompt(job, task, session) do
     intro = "你是由 Symphony 调度的 Agent，当前处于无人值守的工作流程中。你正在处理来自任务跟踪系统的一张工单。"
-    task = PromptBuilder.build_prompt(job.issue, opts)
     pr = if job.pr, do: "PR：#{job.pr.url}"
     revision = if job.mode == :revise, do: "本次决定为 Revise，请继续修订原 PR。"
     role = if session == :fresh, do: String.trim(instructions(job.role))

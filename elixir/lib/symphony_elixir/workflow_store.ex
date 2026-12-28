@@ -50,17 +50,22 @@ defmodule SymphonyElixir.WorkflowStore do
 
   @spec force_reload() :: :ok | {:error, term()}
   def force_reload do
+    with {:ok, _, _} <- snapshot(), do: :ok
+  end
+
+  @doc "读取同一份已校验的配置和正文。文件无效时返回错误，不沿用上一次的授权。"
+  @spec snapshot() :: {:ok, Schema.t(), String.t()} | {:error, term()}
+  def snapshot do
     case Process.whereis(__MODULE__) do
       pid when is_pid(pid) ->
-        GenServer.call(__MODULE__, :force_reload)
+        GenServer.call(pid, :snapshot)
 
       _ ->
-        case load_state(Workflow.workflow_file_path()) do
-          {:ok, _state} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        with {:ok, state} <- load_state(Workflow.workflow_file_path()), do: snapshot_of(state)
     end
   end
+
+  defp snapshot_of(state), do: {:ok, state.settings, state.workflow.prompt_template}
 
   @impl true
   def init(_opts) do
@@ -85,10 +90,10 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  def handle_call(:force_reload, _from, %State{} = state) do
+  def handle_call(:snapshot, _from, %State{} = state) do
     case reload_state(state) do
       {:ok, new_state} ->
-        {:reply, :ok, new_state}
+        {:reply, snapshot_of(new_state), new_state}
 
       {:error, reason, new_state} ->
         {:reply, {:error, reason}, new_state}
@@ -122,15 +127,7 @@ defmodule SymphonyElixir.WorkflowStore do
   defp reload_state(%State{} = state) do
     path = Workflow.workflow_file_path()
 
-    if path != state.path do
-      reload_path(path, state)
-    else
-      reload_current_path(path, state)
-    end
-  end
-
-  defp reload_path(path, state) do
-    case load_state(path) do
+    case load_state(path, state) do
       {:ok, new_state} ->
         {:ok, new_state}
 
@@ -140,38 +137,21 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  defp reload_current_path(path, state) do
-    case current_stamp(path) do
-      {:ok, stamp} when stamp == state.stamp ->
-        {:ok, state}
+  # 同一次读取同时用于比较和解析，避免并发保存时将旧权限标记为新版本。
+  defp load_state(path, previous \\ nil) do
+    case File.read(path) do
+      {:ok, content} when previous.path == path and previous.stamp == content ->
+        {:ok, previous}
 
-      {:ok, _stamp} ->
-        reload_path(path, state)
+      {:ok, content} ->
+        with {:ok, workflow} <- Workflow.parse(content),
+             {:ok, settings} <- Schema.parse(workflow.config),
+             :ok <- Config.validate_settings(settings) do
+          {:ok, %State{path: path, stamp: content, workflow: workflow, settings: settings}}
+        end
 
       {:error, reason} ->
-        log_reload_error(path, reason)
-        {:error, reason, state}
-    end
-  end
-
-  defp load_state(path) do
-    with {:ok, workflow} <- Workflow.load(path),
-         {:ok, settings} <- Schema.parse(workflow.config),
-         :ok <- Config.validate_settings(settings),
-         {:ok, stamp} <- current_stamp(path) do
-      {:ok, %State{path: path, stamp: stamp, workflow: workflow, settings: settings}}
-    else
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp current_stamp(path) when is_binary(path) do
-    with {:ok, stat} <- File.stat(path, time: :posix),
-         {:ok, content} <- File.read(path) do
-      {:ok, {stat.mtime, stat.size, :erlang.phash2(content)}}
-    else
-      {:error, reason} -> {:error, reason}
+        {:error, {:missing_workflow_file, path, reason}}
     end
   end
 
