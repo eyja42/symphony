@@ -50,17 +50,22 @@ defmodule SymphonyElixir.WorkflowStore do
 
   @spec force_reload() :: :ok | {:error, term()}
   def force_reload do
+    with {:ok, _, _} <- snapshot(), do: :ok
+  end
+
+  @doc "读取同一份已校验的配置和正文。文件无效时返回错误，不沿用上一次的授权。"
+  @spec snapshot() :: {:ok, Schema.t(), String.t()} | {:error, term()}
+  def snapshot do
     case Process.whereis(__MODULE__) do
       pid when is_pid(pid) ->
-        GenServer.call(__MODULE__, :force_reload)
+        GenServer.call(pid, :snapshot)
 
       _ ->
-        case load_state(Workflow.workflow_file_path()) do
-          {:ok, _state} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        with {:ok, state} <- load_state(Workflow.workflow_file_path()), do: snapshot_of(state)
     end
   end
+
+  defp snapshot_of(state), do: {:ok, state.settings, state.workflow.prompt_template}
 
   @impl true
   def init(_opts) do
@@ -85,10 +90,10 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  def handle_call(:force_reload, _from, %State{} = state) do
+  def handle_call(:snapshot, _from, %State{} = state) do
     case reload_state(state) do
       {:ok, new_state} ->
-        {:reply, :ok, new_state}
+        {:reply, snapshot_of(new_state), new_state}
 
       {:error, reason, new_state} ->
         {:reply, {:error, reason}, new_state}

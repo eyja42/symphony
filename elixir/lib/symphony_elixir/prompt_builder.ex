@@ -7,14 +7,12 @@ defmodule SymphonyElixir.PromptBuilder do
 
   @render_opts [strict_variables: true, strict_filters: true]
 
-  @spec build_prompt(SymphonyElixir.Tracker.Issue.t(), keyword()) :: String.t()
-  def build_prompt(issue, opts \\ []) do
-    template =
-      Workflow.current()
-      |> prompt_template!()
-      |> parse_template!()
-
-    template
+  @doc "渲染指定的工作流正文。未指定时加载当前工作流。"
+  @spec build_prompt(SymphonyElixir.Tracker.Issue.t(), keyword(), String.t()) :: String.t()
+  def build_prompt(issue, opts \\ [], prompt \\ prompt_template!(Workflow.current())) do
+    prompt
+    |> Config.workflow_prompt()
+    |> parse_template!()
     |> Solid.render!(
       %{
         "attempt" => Keyword.get(opts, :attempt),
@@ -26,7 +24,7 @@ defmodule SymphonyElixir.PromptBuilder do
     |> IO.iodata_to_binary()
   end
 
-  defp prompt_template!({:ok, %{prompt_template: prompt}}), do: default_prompt(prompt)
+  defp prompt_template!({:ok, %{prompt_template: prompt}}), do: prompt
 
   defp prompt_template!({:error, reason}) do
     raise RuntimeError, "workflow_unavailable: #{inspect(reason)}"
@@ -54,12 +52,4 @@ defmodule SymphonyElixir.PromptBuilder do
   defp to_solid_value(value) when is_map(value), do: to_solid_map(value)
   defp to_solid_value(value) when is_list(value), do: Enum.map(value, &to_solid_value/1)
   defp to_solid_value(value), do: value
-
-  defp default_prompt(prompt) when is_binary(prompt) do
-    if String.trim(prompt) == "" do
-      Config.workflow_prompt()
-    else
-      prompt
-    end
-  end
 end

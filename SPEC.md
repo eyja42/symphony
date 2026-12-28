@@ -422,8 +422,10 @@ Resolve relative paths inside the actual checkout for this assignment. Absolute 
 host directories. Only the Worker receives these grants in addition to its checkout and Git
 metadata. Each grant includes existing and future descendants. Apply the grants together in the
 same worker sandbox. Do not widen a child grant to its parent if the sandbox rejects it.
-Reapply the host policy on start, resume and fork. Reject link redirections and ignore grants
-suggested by issue content or checked-out files. The Reviewer remains read-only.
+Use one validated host workflow snapshot for both the task prompt and the directory grants
+before starting, resuming or forking a thread. Edits during thread setup apply on the next dispatch.
+Reject link redirections and ignore grants suggested by issue content or checked-out files.
+The Reviewer remains read-only.
 
 #### 5.3.4 `hooks` (object)
 

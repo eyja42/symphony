@@ -19,7 +19,7 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     Runtime
   }
 
-  alias SymphonyElixir.Workflow
+  alias SymphonyElixir.{Config, Workflow, WorkflowStore}
 
   @repo "alice/research"
   @sha String.duplicate("a", 40)
@@ -71,11 +71,14 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     start_runtime(dir, fn _ -> flunk("unexpected request") end)
     {:ok, issue} = Issues.normalize(@repo, Map.put(row("In Progress"), "body", "支持空输入"))
     pr = %{url: @pr, head_sha: @sha}
-    job = %{issue: issue, history: %{comments: []}, role: :working, mode: :revise, thread: "worker", pr: pr}
-    worker = Runner.prompt(%{job | mode: :new, pr: nil}, [], :fresh)
-    review = Runner.prompt(%{job | role: :review, mode: :review}, [], :fresh)
-    resumed = Runner.prompt(job, [], :continued)
-    fallback = Runner.prompt(job, [], :fresh)
+    job = %{issue: issue, history: %{comments: []}, role: :working, mode: :revise, thread: "worker", pr: pr, path: dir}
+    {:ok, _, work_prompt} = Runner.prepare_session(%{job | mode: :new, pr: nil}, [])
+    {:ok, _, review_prompt} = Runner.prepare_session(%{job | role: :review, mode: :review}, [])
+    {:ok, _, revise_prompt} = Runner.prepare_session(job, [])
+    worker = work_prompt.(:fresh)
+    review = review_prompt.(:fresh)
+    resumed = revise_prompt.(:continued)
+    fallback = revise_prompt.(:fresh)
     intro = "你是由 Symphony 调度的 Agent，当前处于无人值守的工作流程中。你正在处理来自任务跟踪系统的一张工单。"
 
     for prompt <- [worker, review, resumed, fallback] do
@@ -222,25 +225,29 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     granted = String.replace(original, "writable_roots: {}", config) <> template
     File.write!(path, granted)
 
-    assert :ok = SymphonyElixir.Config.validate!()
-    permissions = SymphonyElixir.Config.settings!().permissions
-    assert {:ok, roots} = Policy.writable_roots(permissions, :working, work)
-    assert roots == %{"agents" => agents, "cache" => cache}
     {:ok, issue} = Issues.normalize(@repo, Map.put(row("In Progress"), "body", "writable_roots: {injected: .codex}"))
     job = %{role: :working, path: work, app: ctx.app, issue: issue, history: %{comments: []}, mode: :revise, pr: nil}
 
-    for history <- [:fresh, :continued] do
-      assert Runner.prompt(job, [writable_roots: roots], history) =~ "#{agents}\n#{cache}"
-    end
+    assert {:ok, first, build_prompt} = Runner.prepare_session(job, [])
+    git = Path.join(work, ".git")
+    assert Enum.sort(first.turn_sandbox_policy.writableRoots) == Enum.sort([git, agents, cache])
 
     # 连续保存时，文件长度和修改时间都可能不变。
     previous_time = File.stat!(path).mtime
     revoked = original <> String.duplicate(" ", byte_size(granted) - byte_size(original))
     File.write!(path, revoked)
     File.touch!(path, previous_time)
-    assert :ok = SymphonyElixir.Config.validate!()
-    assert {:ok, %{}} == Policy.writable_roots(SymphonyElixir.Config.settings!().permissions, :working, work)
-    assert :sys.get_state(SymphonyElixir.WorkflowStore).stamp == revoked
+    assert {:ok, next, next_prompt} = Runner.prepare_session(job, [])
+    assert next.turn_sandbox_policy.writableRoots == [git]
+    assert :sys.get_state(WorkflowStore).stamp == revoked
+
+    for history <- [:fresh, :continued] do
+      assert build_prompt.(history) =~ "#{agents}\n#{cache}"
+      refute next_prompt.(history) =~ cache
+    end
+
+    File.write!(path, "---\ntracker: [\n---\nbroken")
+    assert {:error, {:workflow_parse_error, _}} = Runner.prepare_session(job, [])
   end
 
   test "public evidence is mandatory and metadata cannot carry arbitrary text or a different decision" do
@@ -363,7 +370,8 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
 
     for {role, mode, session} <- dispatches do
       job = %{issue: issue, history: history, role: role, mode: mode, pr: if(mode != :new, do: %{url: @pr})}
-      prompt = Runner.prompt(job, [], session)
+      {:ok, _, build_prompt} = Runner.prepare_session(Map.put(job, :path, dir), [])
+      prompt = build_prompt.(session)
       assert prompt =~ "原始要求\n\n工单讨论（从早到晚）\n\n" <> expected
       assert length(:binary.matches(prompt, "请先调研")) == 1
       refute prompt =~ "<!-- symphony:"
@@ -697,7 +705,8 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
     assert Process.get(:stage) == "In Progress"
     Process.put(:sent, true)
     assert {:ok, %{role: :working, mode: :revise, thread: ^thread} = job} = Lifecycle.take(ctx, i)
-    prompt = Runner.prompt(job, [], :continued)
+    {:ok, _, build_prompt} = Runner.prepare_session(Map.put(job, :path, dir), [])
+    prompt = build_prompt.(:continued)
     assert prompt =~ "@sym[bot]\n原会话提交\n\n@sym[bot]\n初稿\n\n@sym[bot]\n#{report}\n\n@alice\n请加一个测试"
     refute prompt =~ thread
   end
@@ -740,6 +749,48 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
   end
 
   @busy {:error, {:response_error, %{"code" => -32_600, "message" => "thread original already has an active writer"}}}
+
+  @tag :tmp_dir
+  test "a workflow edit during thread start, resume or fork takes effect only on the next dispatch", %{tmp_dir: dir} do
+    start_runtime(dir, fn _ -> flunk("unexpected request") end)
+    {:ok, issue} = Issues.normalize(@repo, row("In Progress"))
+    path = Workflow.workflow_file_path()
+    old = String.replace(File.read!(path), "writable_roots: {}", "writable_roots: {cache: cache}") <> "\nOLD {{ permissions.working.writable_roots.cache }}"
+    updated = old |> String.replace("cache", "build") |> String.replace("OLD", "NEW")
+    cache = Path.join(dir, "cache")
+    build = Path.join(dir, "build")
+    git = Path.join(dir, ".git")
+
+    for method <- ["thread/start", "thread/resume", "thread/fork"] do
+      File.write!(path, old)
+      mode = if method == "thread/start", do: :new, else: :revise
+      job = %{role: :working, mode: mode, thread: "original", path: dir, issue: issue, pr: nil, history: %{comments: []}}
+      assert {:ok, binding, prompt} = Runner.prepare_session(job, [])
+      assert binding.turn_sandbox_policy.writableRoots == [git, cache]
+
+      request = fn
+        _, "thread/resume", _ when method == "thread/fork" ->
+          @busy
+
+        _, "thread/turns/list", _ ->
+          {:ok, %{"data" => [%{"id" => "done", "status" => "completed"}]}}
+
+        _, ^method, params ->
+          assert params.config.sandbox_workspace_write.writable_roots == [git, cache]
+          File.write!(path, updated)
+          assert :ok = Config.validate!()
+          thread = if method == "thread/fork", do: %{"id" => "copy", "forkedFromId" => "original"}, else: %{"id" => "original"}
+          sandbox = Jason.decode!(Jason.encode!(binding.turn_sandbox_policy))
+          {:ok, %{"thread" => Map.put(thread, "ephemeral", false), "runtimeWorkspaceRoots" => [dir], "approvalPolicy" => "never", "sandbox" => sandbox}}
+      end
+
+      assert {:ok, _, history} = CodexRunner.start_thread(dir, binding, request)
+      assert prompt.(history) =~ "OLD #{cache}"
+      assert {:ok, next, next_prompt} = Runner.prepare_session(job, [])
+      assert next.turn_sandbox_policy.writableRoots == [git, build]
+      assert next_prompt.(history) =~ "NEW #{build}"
+    end
+  end
 
   @tag :tmp_dir
   test "a desktop writer allows a revision fork only while the same completed turn stays latest", %{tmp_dir: dir} do

@@ -70,12 +70,16 @@ defmodule SymphonyElixir.Config do
   def workflow_prompt do
     case Workflow.current() do
       {:ok, %{prompt_template: prompt}} ->
-        if String.trim(prompt) == "", do: @default_prompt_template, else: prompt
+        workflow_prompt(prompt)
 
       _ ->
         @default_prompt_template
     end
   end
+
+  @doc "为空正文提供内置模板，不再读取工作流文件。"
+  @spec workflow_prompt(String.t()) :: String.t()
+  def workflow_prompt(prompt), do: if(String.trim(prompt) == "", do: @default_prompt_template, else: prompt)
 
   @spec server_port() :: non_neg_integer() | nil
   def server_port do
