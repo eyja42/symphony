@@ -3,6 +3,7 @@ defmodule SymphonyElixir.CLI do
   Escript entrypoint for running Symphony with an explicit WORKFLOW.md path.
   """
 
+  alias SymphonyElixir.GitHubIssueFields.Init
   alias SymphonyElixir.LogFile
 
   @acknowledgement_switch :i_understand_that_this_will_be_running_without_the_usual_guardrails
@@ -24,6 +25,18 @@ defmodule SymphonyElixir.CLI do
 
   @doc false
   @spec main([String.t()], (-> ensure_started_result())) :: no_return()
+  def main([command | _] = args, _) when command in ~w(init status stop) do
+    case Init.run(args) do
+      {:ok, message} ->
+        IO.puts(message)
+        System.halt(0)
+
+      {:error, message} ->
+        IO.puts(:stderr, message)
+        System.halt(1)
+    end
+  end
+
   def main(args, ensure_all_started) do
     case evaluate(args, runtime_deps(ensure_all_started)) do
       :ok ->

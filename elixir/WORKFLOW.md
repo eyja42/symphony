@@ -1,4 +1,8 @@
 ---
+# 此文件保留官方 Linear 示例。个人仓库的 symphony init 会生成独立工作流。
+# tracker.kind 为 github_issue_fields 时，provider 使用 repository 和 app_credentials。
+# human_review.on_pass 和 human_review.on_fail 默认均为 true。
+# permissions.working 和 permissions.review 下的 create_issue 与 edit_requirements 默认关闭。
 tracker:
   kind: linear
   provider:

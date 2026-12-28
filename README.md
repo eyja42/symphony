@@ -12,6 +12,15 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 
 ## Running Symphony
 
+### 个人 GitHub 仓库
+
+在 Windows 或 Linux 的个人部署中，可在已推送首个提交的仓库内执行 `symphony init`。
+每个仓库运行一个官方调度器。个人总看板用同一组 Issue 字段展示进度和待审批事项。
+将 `Symphony Status` 从 `Todo` 改为 `Queued` 才会开工。
+每次派发时，Worker 和 Reviewer 都会收到最新工单正文及按时间排列的全部 Issue 评论。
+修订优先恢复原 Worker。若桌面端占用已完成的会话，Symphony 可从其历史分叉并继续使用原 PR。
+接入、授权和审查流程见 [Elixir 使用说明](elixir/README.md#个人仓库接入)。
+
 ### Requirements
 
 Symphony works best in codebases that have adopted

@@ -5,6 +5,7 @@ defmodule SymphonyElixir.Config.Schema do
 
   import Ecto.Changeset
 
+  alias SymphonyElixir.GitHubIssueFields.Policy
   alias SymphonyElixir.PathSafety
 
   @primary_key false
@@ -62,6 +63,9 @@ defmodule SymphonyElixir.Config.Schema do
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
     def changeset(schema, attrs) do
+      # Issue 字段是唯一的放行条件，标签不参与调度。
+      attrs = if attrs["kind"] == "github_issue_fields", do: Map.delete(attrs, "required_labels"), else: attrs
+
       schema
       |> cast(
         attrs,
@@ -290,6 +294,8 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   embedded_schema do
+    field(:permissions, :map, default: %{})
+    field(:human_review, :map, default: %{"on_pass" => true, "on_fail" => true})
     embeds_one(:tracker, Tracker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:polling, Polling, on_replace: :update, defaults_to_struct: true)
     embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
@@ -383,7 +389,16 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp changeset(attrs) do
     %__MODULE__{}
-    |> cast(attrs, [])
+    |> cast(attrs, [:permissions, :human_review])
+    |> validate_required([:permissions, :human_review])
+    |> validate_change(:human_review, fn :human_review, gates ->
+      if Map.drop(gates, ~w(on_pass on_fail)) == %{} and Enum.all?(Map.values(gates), &is_boolean/1),
+        do: [],
+        else: [human_review: "expected boolean on_pass or on_fail"]
+    end)
+    |> validate_change(:permissions, fn :permissions, permissions ->
+      if Policy.valid?(permissions), do: [], else: [permissions: "invalid role, action or transition"]
+    end)
     |> cast_embed(:tracker, with: &Tracker.changeset/2)
     |> cast_embed(:polling, with: &Polling.changeset/2)
     |> cast_embed(:workspace, with: &Workspace.changeset/2)
@@ -425,17 +440,7 @@ defmodule SymphonyElixir.Config.Schema do
           {settings.tracker.api_key, settings.tracker.assignee, provider, []}
       end
 
-    {active_states, terminal_states} =
-      case settings.tracker.kind do
-        kind when kind in ["linear", "memory"] ->
-          {
-            settings.tracker.active_states || @linear_active_states,
-            settings.tracker.terminal_states || @linear_terminal_states
-          }
-
-        _ ->
-          {settings.tracker.active_states, settings.tracker.terminal_states}
-      end
+    {active_states, terminal_states} = tracker_states(settings.tracker)
 
     tracker = %{
       settings.tracker
@@ -460,8 +465,17 @@ defmodule SymphonyElixir.Config.Schema do
         turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
     }
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex}
+    gates = Map.merge(%__MODULE__{}.human_review, settings.human_review)
+    %{settings | tracker: tracker, workspace: workspace, codex: codex, human_review: gates}
   end
+
+  defp tracker_states(%{kind: "github_issue_fields"}), do: {["Queued", "In Progress"], ["Done", "Closed"]}
+
+  defp tracker_states(%{kind: kind} = tracker) when kind in ["linear", "memory"] do
+    {tracker.active_states || @linear_active_states, tracker.terminal_states || @linear_terminal_states}
+  end
+
+  defp tracker_states(tracker), do: {tracker.active_states, tracker.terminal_states}
 
   defp normalize_keys(value) when is_map(value) do
     Enum.reduce(value, %{}, fn {key, raw_value}, normalized ->

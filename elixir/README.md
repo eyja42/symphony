@@ -11,6 +11,97 @@ This directory contains the current Elixir/OTP implementation of Symphony, based
 
 ![Symphony Elixir screenshot](../.github/media/elixir-screenshot.png)
 
+## 个人仓库接入
+
+适用于已安装本机 Symphony、Git 和 Codex 的 Windows 或 Linux 账户。每个项目只需一个
+GitHub 仓库。Issue、分支、PR 和 CI 都在该仓库中，个人 Project 跨仓库展示工单。
+
+1. 在个人账户下准备仓库，启用 Issues。本地仓库应有提交，`origin` 指向该 GitHub
+   仓库，远程默认分支已有代码。接手别人的仓库时，在自己的 fork 上启用 Issues。
+2. 在项目目录运行 `symphony init`。它读取 Git 配置，用 App 检查远程仓库和字段，
+   在部署目录下写入 `workflows/<owner>/<repo>/WORKFLOW.md`，启动独立进程。
+   首次扫描完成才会显示成功、进程号和本机仪表盘地址。重复执行会保留已有配置并复用实例。
+3. 将本仓库的 Issue 放到开发进度视图的 `Todo`，准备好后移到 `Queued`。
+   扫描只看仓库和 Issue 字段。无字段的 Issue、标签、Project 成员关系都不会触发开发。
+   在总看板外设置 `Queued` 也会触发开发。请自行配置看板的自动收录规则。
+4. 在「待我处理」视图改动 `Symphony Decision`。可选 `Revise`、`Rework`、`Merge`，
+   允许推翻审查建议。无需给机器人发送指令评论。
+
+同一项目目录下执行 `symphony status` 查看实例，`symphony stop` 停止它。
+关掉启动终端后服务继续运行。重启电脑后再次运行 `symphony init`。
+工作流旁的 `logs` 保存运行日志。每个仓库沿用自己的并发配置，无跨仓库总上限。
+
+### 交接与恢复
+
+- 每次派发都以无人值守说明开头，随后是工作流渲染的最新工单内容、从早到晚的全部 Issue 评论、
+  已有 PR 的链接和本次修订决定（如有）。新会话末尾附上角色和交付要求。
+  恢复或分叉原 Worker 也会重新读取完整讨论。所有人的留言和机器人汇报均保留作者与正文，
+  Symphony 的内部恢复标记不进入提示词。回合开始后新增的留言会在下次派发时送达。
+  开发和审查规范可写在目标仓库的 `AGENTS.md` 中。
+- 同一工单串行处理。Worker 从远程默认分支开始，在独立工作区做本地提交。
+  宿主用 App 推送任务分支、提交 PR，并将实现及测试写回 Issue。
+  未提交、未推送到默认分支的本地项目文件不会自动带入工作区。
+- Reviewer 在独立工作区检出 PR 的准确提交，使用新 Codex 线程验证。
+  Issue 中的证据以 `Next-Action: Merge`、`Next-Action: Revise` 或
+  `Next-Action: Rework` 结尾。PR 有更新时旧结论和批准不能用于新提交。
+- `human_review.on_pass` 和 `human_review.on_fail` 分别控制通过和未通过时
+  是否进入 `Human Review` 并将决定设为「待决定」。两者默认开启。
+  关闭对应闸门后执行 Reviewer 的选择。等待人工操作或 CI 时不占用 Agent 名额。
+- `In Progress` 表示调度器已领单，启动会话和等待重试也在此阶段。可用
+  `symphony status` 返回的本机地址查看运行和重试列表。重启后会重新扫描
+  `Queued` 和 `In Progress`，无需手动移回队列。
+- `Revise` 沿用 PR、工作树和反馈，优先恢复原线程。桌面端只查看历史也可能持有写入权。
+  此时 Symphony 在确认最后一个回合已完成后分叉，开工前再核对原线程没有新回合。
+  如果还在运行或无法确认，调度器会退避重试。分叉会在侧栏新增一个会话，交付后下次修订
+  沿用该会话。两个会话共用同一工作树，修订期间请避免在旧会话里同时发起修改。
+  没有线程标识或找不到历史时按完整工单新开会话。原工作树丢失或不匹配时请人工处理。
+- `Rework` 关闭旧 PR，从最新默认分支重新开发，
+  使用新分支和会话。两者无次数限制。
+- `Merge` 核对仓库 CI、合并条件和提交 SHA。检查未完成会等待，失败或受阻会回到
+  人工处理。合并成功后设置 `Done` 并关闭 Issue。直接拖动到 `Merging` 不能代替批准。
+- 进程恢复时重新读取 Issue、PR 和 App 的评论。评论中只附带宿主生成的结构化标识、
+  枚举和摘要校验值。请用新评论补充反馈，编辑机器人正文会导致该记录校验失败。
+  本机不保存状态镜像。工作树位于项目的 `workspaces/symphony`，可在
+  `.git/info/exclude` 中写入 `/workspaces/symphony/` 避免误提交。
+
+### 一次性部署
+
+1. 个人账户的单选 Issue 字段 `Symphony Status` 应有 `Todo`、`Queued`、
+   `In Progress`、`Human Review`、`Merging`、`Done`。
+   `Symphony Decision` 应有「待决定」、`Revise`、`Rework`、`Merge`。
+   将总看板的两个视图分别按上述字段分组，审批视图筛选 `Human Review`。
+2. 个人 GitHub App 需要 Contents、Issues、Pull requests 读写权限和 Checks、
+   Commit statuses 只读权限。安装可覆盖全部仓库，每个进程只申请当前仓库的短期令牌。
+   部署目录下的 `credentials/<owner>-symphony.json` 提供 `owner`、`app_slug`、
+   数字 `app_id`、`client_id`、数字 `installation_id` 和绝对路径 `private_key_path`。
+   将凭证和私钥放在工作树之外。业务写入不回退到个人 GitHub 登录。
+3. 在构建机的 `elixir/` 下运行 `mix build`。生成的 `bin/symphony` 已包含 Elixir 库，
+   部署机只需安装与构建环境兼容的 Erlang/OTP，并确保 `escript` 在 PATH 中。无需单独安装 Elixir 或 Mix。
+   Windows 将 `bin/symphony` 和 `windows/symphony.cmd` 放进部署目录的 `bin`，把该目录加入 PATH。
+   更新 PATH 后，在新终端用 `where.exe escript.exe` 和 `where.exe symphony.cmd` 检查两个命令的位置。
+   Linux 需要 `setsid`，可在 `elixir/` 下运行以下命令，最后一行要求 `~/.local/bin` 在 PATH 中。
+
+   ```sh
+   install -d -m 700 ~/symphony ~/symphony/bin ~/symphony/credentials
+   mkdir -p ~/.local/bin
+   install -m 600 bin/symphony ~/symphony/bin/symphony.escript
+   install -m 700 linux/symphony ~/symphony/bin/symphony
+   ln -s ~/symphony/bin/symphony ~/.local/bin/symphony
+   ```
+
+   如果服务器只允许指定的 Codex 程序创建用户命名空间，可将 `~/symphony/bin/codex`
+   软链接到该程序。启动脚本优先使用部署目录里的命令，无需更改登录终端的默认 Codex。
+   Linux 实例在 SSH 断开后继续运行，系统重启后需再次执行 `symphony init`。
+   通过 `ssh -L 8765:127.0.0.1:<仪表盘端口> <主机>` 可在本机访问 `http://127.0.0.1:8765`。
+   请只在信任的仓库中运行。初始化会自动启动后台调度并允许 Codex 在工作区内运行命令。
+4. 已登录的本机 Codex 使用正式会话、用户配置和项目规则。Worker 使用原生
+   `workspace-write`，Reviewer 使用 `read-only`。Symphony 派发的回合可联网，
+   Worker 还可写入该工作树的 `.git`。恢复线程无需注册自定义权限配置。
+   原生沙箱不单独屏蔽宿主凭证目录，请只向受信任的项目派发工单。
+   宿主提供各自的提交工具，`permissions.working` 与 `permissions.review` 中的
+   `create_issue`、`edit_requirements` 默认关闭。工具权限控制宿主代理的写入，
+   无法保证隔离用户在其他本机工具中保存的全部登录凭证。
+
 ## How it works
 
 1. Polls the configured tracker for candidate work (included adapters: Linear, GitHub Issues, Jira

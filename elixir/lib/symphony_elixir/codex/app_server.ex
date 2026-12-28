@@ -5,6 +5,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   require Logger
   alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
+  alias SymphonyElixir.GitHubIssueFields.CodexRunner
 
   @initialize_id 1
   @thread_start_id 2
@@ -31,6 +32,44 @@ defmodule SymphonyElixir.Codex.AppServer do
         run_turn(session, prompt, issue, opts)
       after
         stop_session(session)
+      end
+    end
+  end
+
+  @doc """
+  仅为已绑定工单启动本机 Codex。新建会话时核对沙箱和工具，回合复用原有事件流。
+  分配失败或回合结束都关闭进程，不回退到通用 shell。
+  """
+  @spec run_project(map(), (:continued | :fresh -> String.t()), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def run_project(issue, build_prompt, %{tracker_settings: %{kind: "github_issue_fields", assignment: %{path: path}}} = binding, opts) do
+    with {:ok, dir} <- validate_workspace_cwd(path, nil),
+         {:ok, port} <- CodexRunner.open_port(dir, @port_line_bytes) do
+      try do
+        request = fn id, method, params ->
+          send_message(port, %{"id" => id, "method" => method, "params" => params})
+          await_response(port, id)
+        end
+
+        with :ok <- send_initialize(port),
+             {:ok, thread, history} <- CodexRunner.start_thread(dir, binding, request) do
+          session = %{
+            port: port,
+            metadata: port_metadata(port, nil),
+            thread_id: thread,
+            workspace: dir,
+            worker_host: nil,
+            approval_policy: "never",
+            auto_approve_requests: false,
+            thread_sandbox: CodexRunner.sandbox(binding.tracker_settings.assignment.role),
+            turn_sandbox_policy: CodexRunner.turn_policy(binding.tracker_settings.assignment.role, dir),
+            dynamic_tool_binding: binding
+          }
+
+          executor = fn tool, args, params -> CodexRunner.invoke(binding, thread, tool, args, params) end
+          CodexRunner.finish(thread, run_turn(session, build_prompt.(history), issue, Keyword.put(opts, :tool_executor, executor)))
+        end
+      after
+        stop_port(port)
       end
     end
   end
@@ -188,6 +227,10 @@ defmodule SymphonyElixir.Codex.AppServer do
         {:ok, workspace}
     end
   end
+
+  # 未绑定具体任务和角色的通用会话不能代替独立的执行器。
+  defp start_port(_workspace, _host, %{tracker_settings: %{kind: "github_issue_fields"}}),
+    do: {:error, :github_issue_fields_requires_isolated_runner}
 
   defp start_port(workspace, nil, dynamic_tool_binding) do
     executable = System.find_executable("bash")
@@ -405,8 +448,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     case Jason.decode(payload_string) do
       {:ok, %{"method" => "turn/completed"} = payload} ->
-        emit_turn_event(on_message, :turn_completed, payload, payload_string, port, payload)
-        {:ok, :turn_completed}
+        complete_turn(port, on_message, payload, payload_string, tool_executor)
 
       {:ok, %{"method" => "turn/failed", "params" => _} = payload} ->
         emit_turn_event(
@@ -475,6 +517,18 @@ defmodule SymphonyElixir.Codex.AppServer do
 
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
     end
+  end
+
+  # 本地项目会话可能只收到携带失败状态的 completed 通知。
+  defp complete_turn(port, on_message, %{"params" => %{"turn" => %{"status" => status}}} = payload, raw, executor)
+       when is_function(executor, 3) and status in ["failed", "interrupted", "cancelled"] do
+    emit_turn_event(on_message, :turn_failed, payload, raw, port, payload)
+    {:error, {:turn_failed, status}}
+  end
+
+  defp complete_turn(port, on_message, payload, raw, _) do
+    emit_turn_event(on_message, :turn_completed, payload, raw, port, payload)
+    {:ok, :turn_completed}
   end
 
   defp emit_turn_event(on_message, event, payload, payload_string, port, payload_details) do
@@ -597,10 +651,13 @@ defmodule SymphonyElixir.Codex.AppServer do
     tool_name = tool_call_name(params)
     arguments = tool_call_arguments(params)
 
-    result =
-      tool_name
-      |> tool_executor.(arguments)
-      |> normalize_dynamic_tool_result()
+    response =
+      case tool_executor do
+        run when is_function(run, 3) -> run.(tool_name, arguments, params)
+        run -> run.(tool_name, arguments)
+      end
+
+    result = normalize_dynamic_tool_result(response)
 
     send_message(port, %{
       "id" => id,
@@ -893,7 +950,11 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp await_response(port, request_id) do
-    with_timeout_response(port, request_id, Config.settings!().codex.read_timeout_ms, "")
+    settings = Config.settings!()
+    # 桌面版冷启动时创建 Windows 沙箱和加载用户技能可能超过通用的 5 秒等待。
+    timeout = settings.codex.read_timeout_ms
+    timeout = if settings.tracker.kind == "github_issue_fields", do: max(timeout, 90_000), else: timeout
+    with_timeout_response(port, request_id, timeout, "")
   end
 
   defp with_timeout_response(port, request_id, timeout_ms, pending_line) do

@@ -6,6 +6,7 @@ defmodule SymphonyElixir.AgentRunner do
   require Logger
   alias SymphonyElixir.Codex.AppServer
   alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
+  alias SymphonyElixir.GitHubIssueFields.Runner
   alias SymphonyElixir.Tracker.Issue
 
   @type worker_host :: String.t() | nil
@@ -33,6 +34,14 @@ defmodule SymphonyElixir.AgentRunner do
         Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
         raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
     end
+  end
+
+  defp run_on_worker_host(%Issue{native_ref: %{tracker: :github_issue_fields}} = issue, recipient, opts, _) do
+    Runner.run(issue,
+      attempt: opts[:attempt],
+      on_message: codex_message_handler(recipient, issue),
+      on_workspace: &send_worker_runtime_info(recipient, issue, nil, &1)
+    )
   end
 
   defp run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do

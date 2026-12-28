@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+umask 077
+export SYMPHONY_HOME="$(dirname "$(dirname "$(readlink -f "$0")")")"
+export PATH="$SYMPHONY_HOME/bin:$SYMPHONY_HOME/otp/bin:$SYMPHONY_HOME/elixir/bin:$PATH"
+exec escript "$SYMPHONY_HOME/bin/symphony.escript" "$@"
