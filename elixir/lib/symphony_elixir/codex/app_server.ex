@@ -5,7 +5,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   require Logger
   alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
-  alias SymphonyElixir.GitHubIssueFields.{CodexRunner, Policy}
+  alias SymphonyElixir.GitHubIssueFields.CodexRunner
 
   @initialize_id 1
   @thread_start_id 2
@@ -42,57 +42,8 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
   @spec run_project(map(), (:continued | :fresh -> String.t()), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def run_project(issue, build_prompt, %{tracker_settings: %{kind: "github_issue_fields", assignment: %{path: path}}} = binding, opts) do
-    case validate_workspace_cwd(path, nil) do
-      {:ok, ^path} -> with_project_server(path, &run_project_turn(&1, &2, issue, build_prompt, binding, opts))
-      {:ok, _} -> {:error, :incorrect_workspace}
-      error -> error
-    end
-  end
-
-  defp run_project_turn(port, request, issue, build_prompt, binding, opts) do
-    job = binding.tracker_settings.assignment
-
-    with {:ok, thread, history} <- CodexRunner.start_thread(job.path, binding, request) do
-      session = %{
-        port: port,
-        metadata: port_metadata(port, nil),
-        thread_id: thread,
-        workspace: job.path,
-        worker_host: nil,
-        approval_policy: "never",
-        auto_approve_requests: false,
-        thread_sandbox: CodexRunner.sandbox(job.role),
-        turn_sandbox_policy: binding.turn_sandbox_policy,
-        dynamic_tool_binding: binding
-      }
-
-      executor = &project_tool(binding, thread, &1, &2, &3)
-      CodexRunner.finish(thread, run_turn(session, build_prompt.(history), issue, Keyword.put(opts, :tool_executor, executor)))
-    end
-  end
-
-  defp project_tool(binding, thread, "symphony_exec_in_root", args, %{"threadId" => thread}) do
-    with {:ok, dir, command} <- Policy.root_command(binding, thread, args),
-         {:ok, %{"exitCode" => code} = result} <- sandbox_command(dir, CodexRunner.command_policy(), command) do
-      %{"success" => code == 0, "output" => Jason.encode!(result)}
-    else
-      {:error, reason} -> %{"success" => false, "output" => "独立沙箱命令未执行成功。#{inspect(reason)}"}
-    end
-  end
-
-  defp project_tool(binding, thread, tool, args, params), do: CodexRunner.invoke(binding, thread, tool, args, params)
-
-  @doc "在指定目录启动独立的 Codex 命令沙箱。不开模型回合，启动失败时不在宿主直接执行命令。"
-  @spec sandbox_command(Path.t(), map(), [String.t()]) :: {:ok, map()} | {:error, term()}
-  def sandbox_command(dir, policy, command) do
-    # Windows 的授权基准是 app-server 启动目录，仅指定 command/exec 的 cwd 不能替换它。
-    with_project_server(dir, fn _port, request ->
-      request.(2, "command/exec", %{cwd: dir, sandboxPolicy: policy, command: command, timeoutMs: 60_000})
-    end)
-  end
-
-  defp with_project_server(dir, run) do
-    with {:ok, port} <- CodexRunner.open_port(dir, @port_line_bytes) do
+    with {:ok, ^path} <- validate_workspace_cwd(path, nil),
+         {:ok, port} <- CodexRunner.open_port(path, @port_line_bytes) do
       try do
         request = fn id, method, params ->
           send_message(port, %{"id" => id, "method" => method, "params" => params})
@@ -100,24 +51,29 @@ defmodule SymphonyElixir.Codex.AppServer do
         end
 
         with :ok <- send_initialize(port),
-             :ok <- sandbox_ready(request) do
-          run.(port, request)
+             {:ok, thread, history} <- CodexRunner.start_thread(path, binding, request) do
+          session = %{
+            port: port,
+            metadata: port_metadata(port, nil),
+            thread_id: thread,
+            workspace: path,
+            worker_host: nil,
+            approval_policy: "never",
+            auto_approve_requests: false,
+            thread_sandbox: CodexRunner.sandbox(binding.tracker_settings.assignment.role),
+            turn_sandbox_policy: binding.turn_sandbox_policy,
+            dynamic_tool_binding: binding
+          }
+
+          executor = fn tool, args, params -> CodexRunner.invoke(binding, thread, tool, args, params) end
+          CodexRunner.finish(thread, run_turn(session, build_prompt.(history), issue, Keyword.put(opts, :tool_executor, executor)))
         end
       after
         stop_port(port)
       end
-    end
-  end
-
-  # 未配置 Windows 沙箱时 command/exec 仍可能成功，不能以进程退出码判断隔离已生效。
-  defp sandbox_ready(request) do
-    if match?({:win32, _}, :os.type()) do
-      case request.(8, "windowsSandbox/readiness", %{}) do
-        {:ok, %{"status" => "ready"}} -> :ok
-        _ -> {:error, :windows_sandbox_not_ready}
-      end
     else
-      :ok
+      {:ok, _} -> {:error, :incorrect_workspace}
+      error -> error
     end
   end
 

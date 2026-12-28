@@ -44,36 +44,11 @@ defmodule SymphonyElixir.GitHubIssueFields.CodexRunner do
   def sandbox(:working), do: "workspace-write"
   def sandbox(:review), do: "read-only"
 
-  @doc "Windows 令牌沙箱无法在只读目录下重新开放子目录。仅把这些授权拆到各自的沙箱。"
-  @spec split_roots(:working | :review, Path.t(), map()) :: {map(), map()}
-  def split_roots(:review, _, _), do: {%{}, %{}}
-
-  def split_roots(:working, dir, roots) do
-    if match?({:win32, _}, :os.type()) do
-      parents = [dir, Path.join(dir, ".git") | Map.values(roots)]
-
-      Map.split_with(roots, fn {_, path} -> Enum.any?(parents, &protected_child?(path, &1)) end)
-    else
-      {%{}, roots}
-    end
-  end
-
-  defp protected_child?(path, parent) do
-    relative = Path.relative_to(String.downcase(path), String.downcase(parent))
-    match?([name, _ | _] when name in ~w(.agents .codex .aws .git), Path.split(relative))
-  end
-
-  @doc "只授权当前命令工作目录，不开放临时目录或额外的 Git 元数据。"
-  @spec command_policy() :: map()
-  def command_policy do
-    %{type: "workspaceWrite", writableRoots: [], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: true}
-  end
-
   @doc "保留工作区与 Git 写权限，只有开发回合叠加宿主指定的目录。"
   @spec turn_policy(:working | :review, Path.t(), map()) :: map()
   def turn_policy(:working, dir, roots) do
     writable = Enum.uniq([Path.join(dir, ".git") | Map.values(roots)])
-    %{command_policy() | writableRoots: writable}
+    %{type: "workspaceWrite", writableRoots: writable, networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: true}
   end
 
   def turn_policy(:review, _dir, _roots), do: %{type: "readOnly", networkAccess: true}
@@ -148,33 +123,12 @@ defmodule SymphonyElixir.GitHubIssueFields.CodexRunner do
   end
 
   defp new_thread(binding, params, request) do
-    # Codex 会把首次注册的工具保存在历史中。工具只接受名称，实际授权始终绑定到当前派发。
-    tools =
-      if binding.tracker_settings.assignment.role == :working and match?({:win32, _}, :os.type()) do
-        [root_tool() | binding.tool_specs]
-      else
-        binding.tool_specs
-      end
-
-    start = Map.merge(params, %{ephemeral: false, dynamicTools: Enum.map(tools, &Map.put(&1, "type", "function"))})
+    start = Map.merge(params, %{ephemeral: false, dynamicTools: Enum.map(binding.tool_specs, &Map.put(&1, "type", "function"))})
 
     case request.(2, "thread/start", start) do
       {:ok, reply} -> check(reply, params, :fresh)
       _ -> {:error, :codex_thread_failed}
     end
-  end
-
-  defp root_tool do
-    %{
-      name: "symphony_exec_in_root",
-      description: "仅用于本次派发明确列出的独立沙箱目录。root 是授权名称，command 是程序和参数数组，工作目录由宿主指定。",
-      inputSchema: %{
-        type: "object",
-        properties: %{root: %{type: "string"}, command: %{type: "array", items: %{type: "string"}, minItems: 1}},
-        required: ~w(root command),
-        additionalProperties: false
-      }
-    }
   end
 
   defp check(%{"thread" => %{"id" => id, "ephemeral" => false}, "runtimeWorkspaceRoots" => [root], "approvalPolicy" => "never"} = reply, params, history) do

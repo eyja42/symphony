@@ -60,7 +60,9 @@ defmodule SymphonyElixir.Workflow do
     end
   end
 
-  defp parse(content) do
+  @doc "解析已读取的工作流快照，确保配置与缓存版本对应同一份内容。"
+  @spec parse(binary()) :: {:ok, loaded_workflow()} | {:error, term()}
+  def parse(content) do
     {front_matter_lines, prompt_lines} = split_front_matter(content)
 
     case front_matter_yaml_to_map(front_matter_lines) do

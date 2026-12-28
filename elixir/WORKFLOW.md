@@ -7,7 +7,7 @@
 # permissions:
 #   working:
 #     writable_roots:
-#       skills: .agents/skills
+#       agents: .agents
 #       cache: D:/scratch/example-cache
 tracker:
   kind: linear

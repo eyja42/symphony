@@ -64,24 +64,6 @@ defmodule SymphonyElixir.GitHubIssueFields.Policy do
     end)
   end
 
-  @doc "复核当前 Worker、工作流授权和目录本身。命令参数不能选择宿主路径或沙箱策略。"
-  @spec root_command(map(), String.t(), term()) :: {:ok, Path.t(), [String.t()]} | {:error, :permission_revoked}
-  def root_command(binding, thread, args) do
-    with nil <- Process.get({__MODULE__, thread}),
-         %{role: :working, path: dir} = job <- binding.tracker_settings.assignment,
-         %{"root" => name, "command" => [_ | _] = command} when map_size(args) == 2 <- args,
-         true <- Enum.all?(command, &is_binary/1),
-         path when is_binary(path) <- binding.isolated_roots[name],
-         {:ok, permissions} <- current_permissions(job),
-         configured when is_binary(configured) <- get_in(permissions, ["working", "writable_roots", name]),
-         ^path <- Path.expand(configured, dir),
-         :ok <- prepare_directory(path) do
-      {:ok, path, command}
-    else
-      _ -> {:error, :permission_revoked}
-    end
-  end
-
   @doc "每个角色只发布自己的成果。可选工具默认不提供。"
   @spec tools(atom(), map()) :: [map()]
   def tools(role, permissions) do
@@ -131,20 +113,12 @@ defmodule SymphonyElixir.GitHubIssueFields.Policy do
   end
 
   defp allowed(job, name) do
-    with {:ok, permissions} <- current_permissions(job),
-         true <- Enum.any?(tools(job.role, permissions), &(&1.name == name)) do
-      :ok
-    else
-      _ -> {:error, :permission_revoked}
-    end
-  end
-
-  defp current_permissions(job) do
     with {:ok, %{app: app}} when app == job.app <- Runtime.context(),
          {:ok, wf} <- Workflow.load(),
          {:ok, %{tracker: %{kind: "github_issue_fields", provider: p}} = settings} <- Schema.parse(wf.config),
-         true <- p == Config.settings!().tracker.provider do
-      {:ok, settings.permissions}
+         true <- p == Config.settings!().tracker.provider,
+         true <- Enum.any?(tools(job.role, settings.permissions), &(&1.name == name)) do
+      :ok
     else
       _ -> {:error, :permission_revoked}
     end

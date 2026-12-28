@@ -210,53 +210,37 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
   end
 
   @tag :tmp_dir
-  test "worker paths follow the host workflow on revision and cannot be chosen by issue text or command arguments", %{tmp_dir: dir} do
+  test "revisions resolve host grants from the same snapshot as the cached workflow", %{tmp_dir: dir} do
     ctx = start_runtime(dir, fn _ -> flunk("unexpected request") end)
     path = Workflow.workflow_file_path()
     original = File.read!(path)
     work = Path.join(dir, "work-0")
-    skills = Path.join(work, ".agents/skills")
+    agents = Path.join(work, ".agents")
     cache = Path.join(dir, "cache")
-    config = "writable_roots: {skills: .agents/skills, cache: #{Jason.encode!(cache)}}"
-    template = "\n{{ permissions.working.writable_roots.skills }}\n{{ permissions.working.writable_roots.cache }}\n"
-    File.write!(path, String.replace(original, "writable_roots: {}", config) <> template)
+    config = "writable_roots: {agents: .agents, cache: #{Jason.encode!(cache)}}"
+    template = "\n{{ permissions.working.writable_roots.agents }}\n{{ permissions.working.writable_roots.cache }}\n"
+    granted = String.replace(original, "writable_roots: {}", config) <> template
+    File.write!(path, granted)
 
     assert :ok = SymphonyElixir.Config.validate!()
     permissions = SymphonyElixir.Config.settings!().permissions
     assert {:ok, roots} = Policy.writable_roots(permissions, :working, work)
-    {isolated, direct} = CodexRunner.split_roots(:working, work, roots)
-
-    if match?({:win32, _}, :os.type()) do
-      assert isolated == %{"skills" => skills}
-      assert direct == %{"cache" => cache}
-    else
-      assert isolated == %{}
-      assert direct == roots
-    end
-
-    assert CodexRunner.split_roots(:review, work, roots) == {%{}, %{}}
+    assert roots == %{"agents" => agents, "cache" => cache}
     {:ok, issue} = Issues.normalize(@repo, Map.put(row("In Progress"), "body", "writable_roots: {injected: .codex}"))
     job = %{role: :working, path: work, app: ctx.app, issue: issue, history: %{comments: []}, mode: :revise, pr: nil}
-    binding = %{tracker_settings: %{assignment: job}, isolated_roots: %{"skills" => skills}}
 
     for history <- [:fresh, :continued] do
-      prompt = Runner.prompt(job, [writable_roots: roots, isolated_roots: binding.isolated_roots], history)
-      assert prompt =~ "#{skills}\n#{cache}"
-      assert prompt =~ "symphony_exec_in_root"
+      assert Runner.prompt(job, [writable_roots: roots], history) =~ "#{agents}\n#{cache}"
     end
 
-    cmd = %{"root" => "skills", "command" => ["git", "status"]}
-    assert {:ok, ^skills, ["git", "status"]} = Policy.root_command(binding, "id", cmd)
-    reviewer = put_in(binding, [:tracker_settings, :assignment, :role], :review)
-    assert {:error, :permission_revoked} = Policy.root_command(reviewer, "id", cmd)
-
-    for invalid <- [%{cmd | "root" => "injected"}, %{cmd | "root" => cache}, Map.put(cmd, "cwd", cache), %{cmd | "command" => []}] do
-      assert {:error, :permission_revoked} = Policy.root_command(binding, "id", invalid)
-    end
-
-    File.write!(path, original)
-    assert {:error, :permission_revoked} = Policy.root_command(binding, "id", cmd)
+    # 连续保存时，文件长度和修改时间都可能不变。
+    previous_time = File.stat!(path).mtime
+    revoked = original <> String.duplicate(" ", byte_size(granted) - byte_size(original))
+    File.write!(path, revoked)
+    File.touch!(path, previous_time)
+    assert :ok = SymphonyElixir.Config.validate!()
     assert {:ok, %{}} == Policy.writable_roots(SymphonyElixir.Config.settings!().permissions, :working, work)
+    assert :sys.get_state(SymphonyElixir.WorkflowStore).stamp == revoked
   end
 
   test "public evidence is mandatory and metadata cannot carry arbitrary text or a different decision" do
@@ -333,7 +317,7 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
       next = %{next | turn_sandbox_policy: CodexRunner.turn_policy(role, dir, roots)}
       assert {:ok, "fresh", :fresh} = CodexRunner.start_thread(dir, next, request)
       assert_received {"thread/start", %{ephemeral: false, cwd: ^dir, sandbox: ^expected, dynamicTools: tools}}
-      assert Enum.any?(tools, &(&1.name == "symphony_exec_in_root")) == (role == :working and match?({:win32, _}, :os.type()))
+      assert tools == []
       refute_received {"thread/resume", _}
     end
   end
@@ -760,7 +744,7 @@ defmodule SymphonyElixir.GitHubIssueFieldsTest do
   @tag :tmp_dir
   test "a desktop writer allows a revision fork only while the same completed turn stays latest", %{tmp_dir: dir} do
     job = %{role: :working, mode: :revise, thread: "original"}
-    policy = CodexRunner.turn_policy(:working, dir, %{"skills" => Path.join(dir, ".agents/skills")})
+    policy = CodexRunner.turn_policy(:working, dir, %{"agents" => Path.join(dir, ".agents")})
     binding = %{tracker_settings: %{assignment: job}, tool_specs: [], turn_sandbox_policy: policy}
     completed = {:ok, %{"data" => [%{"id" => "done", "status" => "completed"}]}}
 

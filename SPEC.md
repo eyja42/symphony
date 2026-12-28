@@ -420,7 +420,8 @@ For local `github_issue_fields` dispatch, the host workflow MAY set
 `permissions.working.writable_roots` to a map of names to directory paths (default `{}`).
 Resolve relative paths inside the actual checkout for this assignment. Absolute paths name
 host directories. Only the Worker receives these grants in addition to its checkout and Git
-metadata. A read-only parent MUST NOT become writable as a side effect of granting a child.
+metadata. Each grant includes existing and future descendants. Apply the grants together in the
+same worker sandbox. Do not widen a child grant to its parent if the sandbox rejects it.
 Reapply the host policy on start, resume and fork. Reject link redirections and ignore grants
 suggested by issue content or checked-out files. The Reviewer remains read-only.
 

@@ -122,15 +122,7 @@ defmodule SymphonyElixir.WorkflowStore do
   defp reload_state(%State{} = state) do
     path = Workflow.workflow_file_path()
 
-    if path != state.path do
-      reload_path(path, state)
-    else
-      reload_current_path(path, state)
-    end
-  end
-
-  defp reload_path(path, state) do
-    case load_state(path) do
+    case load_state(path, state) do
       {:ok, new_state} ->
         {:ok, new_state}
 
@@ -140,38 +132,21 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  defp reload_current_path(path, state) do
-    case current_stamp(path) do
-      {:ok, stamp} when stamp == state.stamp ->
-        {:ok, state}
+  # 同一次读取同时用于比较和解析，避免并发保存时将旧权限标记为新版本。
+  defp load_state(path, previous \\ nil) do
+    case File.read(path) do
+      {:ok, content} when previous.path == path and previous.stamp == content ->
+        {:ok, previous}
 
-      {:ok, _stamp} ->
-        reload_path(path, state)
+      {:ok, content} ->
+        with {:ok, workflow} <- Workflow.parse(content),
+             {:ok, settings} <- Schema.parse(workflow.config),
+             :ok <- Config.validate_settings(settings) do
+          {:ok, %State{path: path, stamp: content, workflow: workflow, settings: settings}}
+        end
 
       {:error, reason} ->
-        log_reload_error(path, reason)
-        {:error, reason, state}
-    end
-  end
-
-  defp load_state(path) do
-    with {:ok, workflow} <- Workflow.load(path),
-         {:ok, settings} <- Schema.parse(workflow.config),
-         :ok <- Config.validate_settings(settings),
-         {:ok, stamp} <- current_stamp(path) do
-      {:ok, %State{path: path, stamp: stamp, workflow: workflow, settings: settings}}
-    else
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp current_stamp(path) when is_binary(path) do
-    with {:ok, stat} <- File.stat(path, time: :posix),
-         {:ok, content} <- File.read(path) do
-      {:ok, {stat.mtime, stat.size, :erlang.phash2(content)}}
-    else
-      {:error, reason} -> {:error, reason}
+        {:error, {:missing_workflow_file, path, reason}}
     end
   end
 

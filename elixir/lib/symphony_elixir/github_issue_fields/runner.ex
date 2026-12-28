@@ -28,16 +28,13 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
     with :ok <- Config.validate!(),
          {:ok, settings} <- Config.settings(),
          {:ok, roots} <- Policy.writable_roots(settings.permissions, job.role, job.path) do
-      {isolated, direct} = CodexRunner.split_roots(job.role, job.path, roots)
-
       binding = %{
         tracker_settings: Map.put(settings.tracker, :assignment, job),
         tool_specs: Policy.tools(job.role, settings.permissions),
-        turn_sandbox_policy: CodexRunner.turn_policy(job.role, job.path, direct),
-        isolated_roots: isolated
+        turn_sandbox_policy: CodexRunner.turn_policy(job.role, job.path, roots)
       }
 
-      prompt_opts = Keyword.merge(opts, writable_roots: roots, isolated_roots: isolated)
+      prompt_opts = Keyword.put(opts, :writable_roots, roots)
 
       case AppServer.run_project(job.issue, &prompt(job, prompt_opts, &1), binding, opts) do
         {:ok, _} -> :ok
@@ -55,10 +52,7 @@ defmodule SymphonyElixir.GitHubIssueFields.Runner do
     revision = if job.mode == :revise, do: "本次决定为 Revise，请继续修订原 PR。"
     role = if session == :fresh, do: String.trim(instructions(job.role))
 
-    isolated = Keyword.get(opts, :isolated_roots, %{})
-    directories = if map_size(isolated) > 0, do: "以下目录请用 symphony_exec_in_root 按名称在独立的 Windows 沙箱中修改，Git 提交仍在原工作区完成。\n#{Jason.encode!(isolated)}"
-
-    [intro, String.trim(task), discussion(job.history.comments), pr, revision, directories, role]
+    [intro, String.trim(task), discussion(job.history.comments), pr, revision, role]
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
   end

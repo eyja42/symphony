@@ -43,7 +43,7 @@ permissions:
     create_issue: false
     edit_requirements: false
     writable_roots:
-      skills: .agents/skills
+      agents: .agents
       cache: D:/scratch/example-cache
   review:
     create_issue: false
@@ -51,9 +51,9 @@ permissions:
 ```
 
 `workspace` 是所有工单工作区的父目录。它的相对路径以宿主工作流所在目录为基准。
-上例中，`skills` 指向各自的 `<workspace>/<工单>/work-<编号>/.agents/skills`，
+上例中，`agents` 指向各自的 `<workspace>/<工单>/work-<编号>/.agents`，
 `cache` 指向所有 Worker 共用的宿主目录。可在工作流正文中写
-`技能目录为 {{ permissions.working.writable_roots.skills }}`，模板会得到本次检出下的绝对路径。
+`技能目录为 {{ permissions.working.writable_roots.agents }}/skills`，模板会得到本次检出下的绝对路径。
 Reviewer 可以渲染同一模板，路径按审查工作树展开，文件系统仍为只读。
 
 - `writable_roots` 默认为 `{}`，Worker 保留工作树和 `.git` 写权限。
@@ -61,12 +61,11 @@ Reviewer 可以渲染同一模板，路径按审查工作树展开，文件系�
   Issue、评论和检出文件不能声明授权。请将工作流和凭据存放在授权范围之外。
 - 使用非空名称和明确的目录路径。需要访问检出目录外的位置时写绝对路径。
   不使用 `..`、`~`、符号链接或 Windows 目录联接。Worker 启动前会创建缺失目录。
-- Windows 令牌沙箱无法在只读父目录内直接开放子目录。对于 `.agents/skills`，
-  Worker 通过 `symphony_exec_in_root` 选择 `skills`，在该目录的独立 Codex 沙箱中运行命令。
-  其他 `.agents` 内容仍受保护。普通文件、共享缓存及 Git 提交使用主回合。
-  独立沙箱启动失败时不会在宿主直接执行命令。
-  Codex 只在创建线程时注册工具。升级前创建的线程在恢复或分叉时无法补注册，
-  需要新建 Worker 线程才能使用这类受保护的子目录。
+- 目录授权包括现有和新增的子目录。Windows 的 Codex elevated 沙箱可能拒绝在只读的
+  `.agents` 下只开放技能子目录。需要修改技能且接受整个目录可写时，按上例显式授权
+  `.agents`。所有目录与工作树共用同一个回合。Symphony 不会自动扩大授权范围。
+  若同一工作树先以默认权限运行，Windows 可能保留对 `.agents` 的拒绝写入规则。
+  这时即使追加授权并重新启动 Codex 也可能无法写入。请在首次派工前配置，或使用新的工作树。
 
 在已配置 Codex 沙箱的 Windows 宿主上，从 `elixir/` 运行下列测试。测试使用临时 Git 仓库和
 真实的 Codex `command/exec`，核对写入结果、越界拒绝、提交内容和 Reviewer 只读，不调用模型或 GitHub。
